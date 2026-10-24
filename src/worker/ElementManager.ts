@@ -102,6 +102,7 @@ export const t = {
   ROLES_CLICKABLE: stringSet(
     new Set([
       "button",
+      "combobox",
       "checkbox",
       "link",
       "menuitem",
