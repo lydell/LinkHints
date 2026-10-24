@@ -44,11 +44,6 @@ const ATTRIBUTES_CLICKABLE = new Set<string>([
   "data-image-url",
 ]);
 
-const ATTRIBUTES_NOT_CLICKABLE = new Set<string>([
-  // Google.
-  "data-hveid",
-]);
-
 export const t = {
   // If `.getVisibleElements` is taking too long, skip remaining elements.
   // Chrome’s implementation of `document.elementFromPoint` is not optimized for
@@ -149,7 +144,6 @@ export const t = {
   MIN_SIZE_ICON: unsignedFloat(10), // px
 
   ATTRIBUTES_CLICKABLE: stringSet(ATTRIBUTES_CLICKABLE),
-  ATTRIBUTES_NOT_CLICKABLE: stringSet(ATTRIBUTES_NOT_CLICKABLE),
 
   // Find actual images as well as icon font images. Matches for example “Icon”,
   // “glyphicon”, “fa” and “fa-thumbs-up” but not “face or “alfa”.
@@ -525,17 +519,6 @@ export default class ElementManager {
 
         if (t.REGEX_CLICKABLE_CLASS.value.test(element.className)) {
           return "clickable";
-        }
-
-        // "clickable-event" matched in the next `if` is the lowest quality and
-        // has the biggest risk of false positives. Make sure that some of them
-        // don’t get hints.
-        if (
-          Array.from(t.ATTRIBUTES_NOT_CLICKABLE.value).some((attr) =>
-            element.hasAttribute(attr)
-          )
-        ) {
-          return undefined;
         }
 
         if (
