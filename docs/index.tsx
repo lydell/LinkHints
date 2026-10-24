@@ -81,12 +81,7 @@ const SECTIONS = [
           Hints bring to the table?
         </p>
         <p>
-          Link Hints keeps track of all clickable elements in the background
-          when your browser is idle, in an attempt to make hints appear more
-          quickly.
-        </p>
-        <p>
-          Other than accurately finding clickable elements, Link Hints also
+          Link Hints tries to very accurately find clickable elements, and also
           focuses on <strong>placing the hints intuitively</strong> and being
           generally <strong>easy to use</strong> and configure.
         </p>
@@ -117,18 +112,6 @@ const SECTIONS = [
             </a>
             .
           </li>
-          <li>
-            Background tracking of visible elements using{" "}
-            <a href="https://developer.mozilla.org/en-US/docs/Web/API/MutationObserver">
-              MutationObserver
-            </a>
-            and{" "}
-            <a href="https://developer.mozilla.org/en-US/docs/Web/API/Window/requestIdleCallback">
-              requestIdleCallback
-            </a>
-            .
-          </li>
-          <li>Tracking of elements with click listeners.</li>
           <li>Tracking elements and updating hints while showing them.</li>
           <li>Text based hint positioning.</li>
           <li>

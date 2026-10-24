@@ -2446,15 +2446,13 @@ function getCombiningUrl(
 }
 
 function shouldCombineHintsForClick(element: ElementWithHint): boolean {
-  const { url, hasClickListener } = element;
+  const { url } = element;
   // The diff expander buttons on GitHub are links to the same fragment
   // identifier. So are Bootstrap carousel next/previous “buttons”. So it’s not
   // safe to combine links with fragment identifiers at all. (They may be
   // powered by delegated event listeners.) I guess they aren’t as common
-  // anyway. Also don’t combine if the elements themselves have click listeners.
-  // Some sites use `<a>` as buttons with click listeners but still include an
-  // href for some reason.
-  return url !== undefined && !url.includes("#") && !hasClickListener;
+  // anyway.
+  return url !== undefined && !url.includes("#");
 }
 
 async function runContentScripts(
@@ -2917,7 +2915,6 @@ function mergeElements(
       // Keep the original text weight so that hints don't change.
       textWeight: element.textWeight,
       isTextInput: update.isTextInput,
-      hasClickListener: update.hasClickListener,
       frame: element.frame,
       hidden: false,
       weight: element.weight,

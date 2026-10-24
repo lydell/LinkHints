@@ -34,7 +34,6 @@ export type VisibleElement = {
   element: HTMLElement;
   type: ElementType;
   measurements: HintMeasurements;
-  hasClickListener: boolean;
 };
 
 export type ElementReport = {
@@ -47,7 +46,6 @@ export type ElementReport = {
   textContent: boolean;
   textWeight: number;
   isTextInput: boolean;
-  hasClickListener: boolean;
 };
 
 export type ExtendedElementReport = ElementReport & {

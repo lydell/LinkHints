@@ -81,6 +81,17 @@ declare namespace browser.runtime {
   export function getDocumentId(target: Window): string;
 }
 
+// This was missing in `@types/firefox-webext-browser` at the time of writing.
+declare namespace browser.dom {
+  export function openOrClosedShadowRoot(
+    element: HTMLElement
+  ): ShadowRoot | null;
+}
+
+interface HTMLElement {
+  openOrClosedShadowRoot: ShadowRoot | null;
+}
+
 interface ShadowRoot {
   elementFromPoint: Document["elementFromPoint"];
   elementsFromPoint: Document["elementsFromPoint"];

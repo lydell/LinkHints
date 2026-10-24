@@ -16,8 +16,6 @@ export type Stats = ReturnType<typeof Stats>;
 export const Stats = fieldsAuto({
   url: string,
   numTotalElements: number,
-  numTrackedElements: number,
-  numVisibleFrames: number,
   durations: Durations,
 });
 

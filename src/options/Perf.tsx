@@ -214,8 +214,6 @@ function sumStats(
       {
         url: title,
         numTotalElements: sum(({ numTotalElements }) => numTotalElements),
-        numTrackedElements: sum(({ numTrackedElements }) => numTrackedElements),
-        numVisibleFrames: sum(({ numVisibleFrames }) => numVisibleFrames),
         durations: sumDurations(stats.map(({ durations }) => durations)),
       },
     ];
@@ -265,14 +263,10 @@ function statsToRows(allStats: Array<Array<Stats>>): Array<{
       return match !== undefined
         ? {
             numTotalElements: match.numTotalElements.toString(),
-            numTrackedElements: match.numTrackedElements.toString(),
-            numVisibleFrames: match.numVisibleFrames.toString(),
             durations: match.durations,
           }
         : {
             numTotalElements: "-",
-            numTrackedElements: "-",
-            numVisibleFrames: "-",
             durations: [],
           };
     });
@@ -284,14 +278,6 @@ function statsToRows(allStats: Array<Array<Stats>>): Array<{
         {
           heading: "# total elements",
           values: allData.map(({ numTotalElements }) => numTotalElements),
-        },
-        {
-          heading: "# tracked elements",
-          values: allData.map(({ numTrackedElements }) => numTrackedElements),
-        },
-        {
-          heading: "# visible frames",
-          values: allData.map(({ numVisibleFrames }) => numVisibleFrames),
         },
       ],
     };

@@ -6,9 +6,7 @@ import type {
   VisibleElement,
 } from "../shared/hints";
 import {
-  addEventListener,
   Box,
-  fireAndForget,
   getElementFromPoint,
   getElementsFromPoint,
   getLabels,
@@ -17,7 +15,6 @@ import {
   log,
   NON_WHITESPACE,
   partition,
-  Resets,
   SKIP_TEXT_ELEMENTS,
   walkTextNodes,
 } from "../shared/main";
@@ -31,41 +28,6 @@ import {
   unsignedFloat,
   unsignedInt,
 } from "../shared/tweakable";
-import injected, {
-  CLICKABLE_CHANGED_EVENT,
-  CLICKABLE_EVENT_NAMES,
-  CLICKABLE_EVENT_PROPS,
-  CLOSED_SHADOW_ROOT_CREATED_1_EVENT,
-  CLOSED_SHADOW_ROOT_CREATED_2_EVENT,
-  DOCUMENT_WRITE_EVENT,
-  FLUSH_EVENT,
-  FromInjected,
-  OPEN_SHADOW_ROOT_CREATED_EVENT,
-  QUEUE_EVENT,
-  REGISTER_SECRET_ELEMENT_EVENT,
-  RESET_EVENT,
-} from "./injected";
-
-// Keep the above imports and this object in sync. See injected.ts.
-const constants = {
-  CLICKABLE_CHANGED_EVENT: JSON.stringify(CLICKABLE_CHANGED_EVENT),
-  CLICKABLE_EVENT_NAMES: JSON.stringify(CLICKABLE_EVENT_NAMES),
-  CLICKABLE_EVENT_PROPS: JSON.stringify(CLICKABLE_EVENT_PROPS),
-  CLOSED_SHADOW_ROOT_CREATED_1_EVENT: JSON.stringify(
-    CLOSED_SHADOW_ROOT_CREATED_1_EVENT
-  ),
-  CLOSED_SHADOW_ROOT_CREATED_2_EVENT: JSON.stringify(
-    CLOSED_SHADOW_ROOT_CREATED_2_EVENT
-  ),
-  FLUSH_EVENT: JSON.stringify(FLUSH_EVENT),
-  OPEN_SHADOW_ROOT_CREATED_EVENT: JSON.stringify(
-    OPEN_SHADOW_ROOT_CREATED_EVENT
-  ),
-  QUEUE_EVENT: JSON.stringify(QUEUE_EVENT),
-  DOCUMENT_WRITE_EVENT: JSON.stringify(DOCUMENT_WRITE_EVENT),
-  REGISTER_SECRET_ELEMENT_EVENT: JSON.stringify(REGISTER_SECRET_ELEMENT_EVENT),
-  RESET_EVENT: JSON.stringify(RESET_EVENT),
-};
 
 const ATTRIBUTES_CLICKABLE = new Set<string>([
   // These are supposed to be used with a `role` attribute. In some GitHub
@@ -188,19 +150,6 @@ export const t = {
   ATTRIBUTES_CLICKABLE: stringSet(ATTRIBUTES_CLICKABLE),
   ATTRIBUTES_NOT_CLICKABLE: stringSet(ATTRIBUTES_NOT_CLICKABLE),
 
-  ATTRIBUTES_MUTATION: stringSet(
-    new Set([
-      "class",
-      "contenteditable",
-      "disabled",
-      "href",
-      "role",
-      ...CLICKABLE_EVENT_PROPS,
-      ...ATTRIBUTES_CLICKABLE,
-      ...ATTRIBUTES_NOT_CLICKABLE,
-    ])
-  ),
-
   // Find actual images as well as icon font images. Matches for example “Icon”,
   // “glyphicon”, “fa” and “fa-thumbs-up” but not “face or “alfa”.
   SELECTOR_IMAGE: selectorString(
@@ -222,221 +171,12 @@ type Rejected = {
   };
 };
 
-type Record = {
-  addedNodes: Array<Node> | NodeListOf<Node>;
-  removedNodes: Array<Node> | NodeListOf<Node>;
-  attributeName: string | null;
-  target: Node;
-};
-
-type QueueItem =
-  | {
-      type: "ClickableChanged";
-      target: EventTarget;
-      clickable: boolean;
-    }
-  | {
-      type: "Records";
-      records: Array<MutationRecord> | Array<Record>;
-      recordIndex: number;
-      addedNodeIndex: number;
-      removedNodeIndex: number;
-      childIndex: number;
-      children: NodeListOf<HTMLElement> | undefined;
-      removalsOnly: boolean;
-    };
-
-type MutationType = "added" | "changed" | "removed";
-
-type ShadowRootData = {
-  shadowRoot: ShadowRoot;
-  mutationObserver: MutationObserver;
-  resets: Resets;
-  active: boolean;
-};
-
-type Deadline = { timeRemaining: () => number };
-
-const infiniteDeadline: Deadline = {
-  timeRemaining: () => Infinity,
-};
-
+// TODO: This is now stateless, so it does not need to be a class.
 export default class ElementManager {
-  onMutationExternal: (records: Array<MutationRecord>) => unknown;
-
-  onDocumentWriteExternal: () => unknown;
-
-  queue: Queue<QueueItem> = makeEmptyQueue();
-
-  injectedHasQueue = false;
-
-  injectedListeners = new Map<string, Array<() => unknown>>();
-
-  elements = new Map<HTMLElement, ElementType>();
-
-  visibleFrames = new Set<HTMLFrameElement | HTMLIFrameElement>();
-
-  elementsWithClickListeners = new WeakSet<HTMLElement>();
-
-  shadowRoots = new WeakMap<Element, ShadowRootData>();
-
-  idleCallbackId: IdleCallbackID | undefined = undefined;
-
-  secretElementResets = new Resets();
-
-  windowListenerResets = new Resets();
-
-  frameIntersectionObserver = new IntersectionObserver(
-    this.onFrameIntersection.bind(this)
-  );
-
-  mutationObserver = new MutationObserver(this.onMutation.bind(this));
-
-  removalObserver = new MutationObserver(this.onRemoval.bind(this));
-
-  constructor({
-    onMutation,
-    onDocumentWrite,
-  }: {
-    onMutation: (records: Array<MutationRecord>) => unknown;
-    onDocumentWrite: () => unknown;
-  }) {
-    this.onMutationExternal = onMutation;
-    this.onDocumentWriteExternal = onDocumentWrite;
-  }
-
-  async start(): Promise<void> {
-    this.addWindowListeners();
-
-    this.injectScript();
-
-    // Wait for tweakable values to load before starting the MutationObserver,
-    // in case the user has changed `ATTRIBUTES_MUTATION`. After the
-    // MutationObserver has been started, queue all elements and frames added
-    // before the observer was running.
-    await tMeta.loaded;
-
-    mutationObserve(this.mutationObserver, document);
-
-    // Pick up all elements present in the initial HTML payload. Large HTML
-    // pages are usually streamed in chunks. As later chunks arrive and are
-    // rendered, each new element will trigger the MutationObserver.
-    if (document.documentElement !== null) {
-      const records: Array<Record> = [
-        {
-          addedNodes: [document.documentElement],
-          removedNodes: [],
-          attributeName: null,
-          target: document.documentElement,
-        },
-      ];
-      this.queueRecords(records);
-    }
-
-    for (const frame of document.querySelectorAll("iframe, frame")) {
-      this.frameIntersectionObserver.observe(frame);
-    }
-  }
-
-  stop(): void {
-    if (this.idleCallbackId !== undefined) {
-      cancelIdleCallback(this.idleCallbackId);
-    }
-
-    this.frameIntersectionObserver.disconnect();
-    this.mutationObserver.disconnect();
-    this.removalObserver.disconnect();
-    this.queue = makeEmptyQueue();
-    this.injectedHasQueue = false;
-    this.injectedListeners = new Map<string, Array<() => unknown>>();
-    this.elements.clear();
-    this.visibleFrames.clear();
-    // `WeakSet`s don’t have a `.clear()` method.
-    this.elementsWithClickListeners = new WeakSet();
-    this.shadowRoots = new WeakMap();
-    this.idleCallbackId = undefined;
-    this.windowListenerResets.reset();
-    this.secretElementResets.reset();
-    this.sendInjectedEvent(RESET_EVENT);
-  }
-
-  addWindowListeners(): void {
-    // When adding new event listeners, consider also subscribing in
-    // `onRegisterSecretElement` and `setShadowRoot`.
-    if (BROWSER !== "firefox") {
-      this.windowListenerResets.reset();
-      this.windowListenerResets.add(
-        addEventListener(
-          window,
-          CLICKABLE_CHANGED_EVENT,
-          this.onClickableChanged.bind(this),
-          "ElementManager#onClickableChanged"
-        ),
-        addEventListener(
-          window,
-          QUEUE_EVENT,
-          this.onInjectedQueue.bind(this),
-          "ElementManager#onInjectedQueue"
-        ),
-        addEventListener(
-          window,
-          DOCUMENT_WRITE_EVENT,
-          this.onDocumentWrite.bind(this),
-          "ElementManager#onDocumentWrite"
-        ),
-        addEventListener(
-          window,
-          OPEN_SHADOW_ROOT_CREATED_EVENT,
-          this.onOpenShadowRootCreated.bind(this),
-          "ElementManager#onOpenShadowRootCreated"
-        ),
-        addEventListener(
-          window,
-          CLOSED_SHADOW_ROOT_CREATED_1_EVENT,
-          this.onClosedShadowRootCreated.bind(this),
-          "ElementManager#onClosedShadowRootCreated"
-        ),
-        addEventListener(
-          window,
-          REGISTER_SECRET_ELEMENT_EVENT,
-          this.onRegisterSecretElement.bind(this),
-          "ElementManager#onRegisterSecretElement"
-        )
-      );
-    }
-  }
-
-  injectScript(): void {
-    // Neither Chrome nor Firefox allow inline scripts in the options page. It’s
-    // not needed there anyway.
-    if (window.location.protocol.endsWith("-extension:")) {
-      return;
-    }
-
-    if (BROWSER === "firefox") {
-      injected(this);
-      return;
-    }
-
-    const rawCode = replaceConstants(injected.toString());
-    const code = `(${rawCode})()`;
-    const script = document.createElement("script");
-
-    // Chrome nicely allows inline scripts inserted by an extension regardless
-    // of CSP. I look forward to the day Firefox works this way too. See
-    // <bugzil.la/1446231> and <bugzil.la/1267027>.
-    script.textContent = code;
-
-    (document.documentElement ?? document).append(script);
-    script.remove();
-  }
-
   makeStats(durations: Durations): Stats {
     return {
       url: window.location.href,
       numTotalElements: Array.from(this.getAllElements(document)).length,
-      numTrackedElements: this.elements.size,
-      numVisibleFrames: this.visibleFrames.size,
       durations,
     };
   }
@@ -454,9 +194,9 @@ export default class ElementManager {
     for (const child of children) {
       yield child as HTMLElement;
 
-      const root = this.shadowRoots.get(child);
-      if (root !== undefined) {
-        yield* this.getAllElements(root.shadowRoot);
+      const shadowRoot = getShadowRoot(child);
+      if (shadowRoot !== null) {
+        yield* this.getAllElements(shadowRoot);
       }
     }
   }
@@ -466,566 +206,11 @@ export default class ElementManager {
     if (activeElement === null) {
       return undefined;
     }
-    const root = this.shadowRoots.get(activeElement);
-    if (root !== undefined) {
-      return this.getActiveElement(root.shadowRoot);
+    const shadowRoot = getShadowRoot(activeElement);
+    if (shadowRoot !== null) {
+      return this.getActiveElement(shadowRoot);
     }
     return activeElement as HTMLElement;
-  }
-
-  queueItem(item: QueueItem): void {
-    this.queue.items.push(item);
-    this.requestIdleCallback();
-  }
-
-  queueRecords(
-    records: Array<MutationRecord> | Array<Record>,
-    { removalsOnly = false }: { removalsOnly?: boolean } = {}
-  ): void {
-    if (records.length > 0) {
-      this.queueItem({
-        type: "Records",
-        records,
-        recordIndex: 0,
-        addedNodeIndex: 0,
-        removedNodeIndex: 0,
-        childIndex: 0,
-        children: undefined,
-        removalsOnly,
-      });
-    }
-  }
-
-  requestIdleCallback(): void {
-    if (this.idleCallbackId === undefined) {
-      this.idleCallbackId = requestIdleCallback((deadline) => {
-        this.idleCallbackId = undefined;
-        this.flushQueue(deadline);
-      });
-    }
-  }
-
-  onFrameIntersection(entries: Array<IntersectionObserverEntry>): void {
-    for (const entry of entries) {
-      const element = entry.target;
-      if (
-        element instanceof HTMLIFrameElement ||
-        element instanceof HTMLFrameElement
-      ) {
-        if (entry.isIntersecting) {
-          this.visibleFrames.add(element);
-        } else {
-          this.visibleFrames.delete(element);
-        }
-      }
-    }
-  }
-
-  onMutation(records: Array<MutationRecord>): void {
-    if (records.length > 0) {
-      this.queueRecords(records);
-      this.observeRemovals(records);
-      this.onMutationExternal(records);
-    }
-  }
-
-  onRemoval(records: Array<MutationRecord>): void {
-    this.queueRecords(records, {
-      // Ignore added nodes and changed attributes.
-      removalsOnly: true,
-    });
-    this.observeRemovals(records);
-  }
-
-  // Imagine this scenario:
-  //
-  // 1. A grand-parent of a clickable element is removed.
-  // 2. This triggers `onMutation`.
-  // 3. The page removes the clickable element (or a parent of it) from the
-  //    grand-parent for some reason (even though the grand-parent is already
-  //    removed from the DOM).
-  // 4. This does not trigger `onMutation`, since it listens to changes inside
-  //    `document`, but this happens in a detached tree.
-  // 5. The queue is flushed. Running `.querySelectorAll("*")` on the
-  //    grand-parent now won’t include the clickable element, leaving it behind in
-  //    `this.elements` even though it has been removed.
-  //
-  // For this reason, we have to immediately observe all removed nodes for more
-  // removals in their subtree, so that we don’t miss any removed elements.
-  // MutationObservers don’t have an `.unobserve` method, so all of these are
-  // unsubscribed in bulk when `this.queue` is emptied by calling
-  // `.disconnect()`.
-  observeRemovals(records: Array<MutationRecord>): void {
-    for (const record of records) {
-      for (const node of record.removedNodes) {
-        this.removalObserver.observe(node, {
-          childList: true,
-          subtree: true,
-        });
-      }
-    }
-  }
-
-  onClickableChanged(event: CustomEvent): void {
-    this.onInjectedMessage({
-      type: "ClickableChanged",
-      target: getTarget(event),
-      clickable: Boolean(event.detail),
-    });
-  }
-
-  onInjectedQueue(event: CustomEvent): void {
-    this.onInjectedMessage({ type: "Queue", hasQueue: Boolean(event.detail) });
-  }
-
-  onDocumentWrite(): void {
-    this.onInjectedMessage({ type: "DocumentWrite" });
-  }
-
-  onOpenShadowRootCreated(event: CustomEvent): void {
-    const target = getTarget(event);
-    if (target instanceof HTMLElement) {
-      const { shadowRoot } = target;
-      if (shadowRoot !== null) {
-        log("log", "ElementManager#onOpenShadowRootCreated", shadowRoot);
-        this.onInjectedMessage({ type: "ShadowRootCreated", shadowRoot });
-      }
-    }
-  }
-
-  onClosedShadowRootCreated(event: CustomEvent): void {
-    const target = getTarget(event);
-    if (target instanceof HTMLElement) {
-      // Closed shadow roots are reported in two phases. First, a temporary
-      // element is created and `CLOSED_SHADOW_ROOT_CREATED_1_EVENT` is
-      // dispatched on it. That’s `target` here.
-      // Then, the temporary element is moved into the closed shadow root and
-      // `CLOSED_SHADOW_ROOT_CREATED_2_EVENT` is dispatched on it. Now we can
-      // call `target.getRootNode()` to obtain the closed shadow root.
-      // So why are two phases needed? In `CLOSED_SHADOW_ROOT_CREATED_2_EVENT`,
-      // we can never get a reference to the temporary element, because that’s
-      // how closed shadow roots work. Events from within closed shadow roots
-      // appear to come from its host element.
-      target.addEventListener(
-        CLOSED_SHADOW_ROOT_CREATED_2_EVENT,
-        () => {
-          // This has to be done immediately (cannot be done when flushing the
-          // queue), since `target` is a temporary element that is removed just
-          // after this event listener is finished.
-          const root = target.getRootNode();
-          if (root instanceof ShadowRoot) {
-            log("log", "ElementManager#onClosedShadowRootCreated", root);
-            this.onInjectedMessage({
-              type: "ShadowRootCreated",
-              shadowRoot: root,
-            });
-          }
-        },
-        { capture: true, passive: true, once: true }
-      );
-    }
-  }
-
-  onRegisterSecretElement(event: CustomEvent): void {
-    const target = getTarget(event);
-    if (target instanceof HTMLElement) {
-      log("log", "ElementManager#onRegisterSecretElement", target);
-      this.secretElementResets.reset();
-      this.secretElementResets.add(
-        addEventListener(
-          target,
-          CLICKABLE_CHANGED_EVENT,
-          this.onClickableChanged.bind(this),
-          "ElementManager#onClickableChanged"
-        ),
-        addEventListener(
-          target,
-          OPEN_SHADOW_ROOT_CREATED_EVENT,
-          this.onOpenShadowRootCreated.bind(this),
-          "ElementManager#onOpenShadowRootCreated"
-        ),
-        addEventListener(
-          target,
-          CLOSED_SHADOW_ROOT_CREATED_1_EVENT,
-          this.onClosedShadowRootCreated.bind(this),
-          "ElementManager#onClosedShadowRootCreated"
-        )
-      );
-    }
-  }
-
-  onInjectedMessage(message: FromInjected): void {
-    switch (message.type) {
-      case "ClickableChanged":
-        this.queueItem(message);
-        break;
-
-      case "ShadowRootCreated":
-        this.setShadowRoot(message.shadowRoot);
-        break;
-
-      case "Queue":
-        this.injectedHasQueue = message.hasQueue;
-        break;
-
-      case "DocumentWrite":
-        // This is triggered from a pre-hook; wait for the original method
-        // (`document.open()` or `document.write()`) to be called before
-        // re-adding listeners (since those methods clear the listeners).
-        fireAndForget(
-          Promise.resolve().then(() => {
-            this.addWindowListeners();
-            this.onDocumentWriteExternal();
-          }),
-          "ElementManager#onInjectedMessage DocumentWrite"
-        );
-        break;
-    }
-  }
-
-  addEventListener(eventName: string, fn: () => unknown): void {
-    const previous = this.injectedListeners.get(eventName) ?? [];
-    this.injectedListeners.set(eventName, previous.concat(fn));
-  }
-
-  sendInjectedEvent(eventName: string): void {
-    if (BROWSER === "firefox") {
-      const listeners = this.injectedListeners.get(eventName) ?? [];
-      for (const listener of listeners) {
-        listener();
-      }
-    } else {
-      document.dispatchEvent(new CustomEvent(eventName));
-    }
-  }
-
-  setShadowRoot(shadowRoot: ShadowRoot): void {
-    // MutationObservers don’t have an `.unobserve` method, so each shadow root
-    // has its own MutationObserver, which can be `.disconnect()`:ed when hosts
-    // are removed.
-    const mutationObserver = new MutationObserver(this.onMutation.bind(this));
-    const resets = new Resets();
-
-    mutationObserve(mutationObserver, shadowRoot);
-
-    this.shadowRoots.set(shadowRoot.host, {
-      shadowRoot,
-      mutationObserver,
-      resets,
-      active: true,
-    });
-
-    // Note that when shadow roots are brand new (just created by
-    // `.attachShadow`), `childNodes` is always empty since the page hasn’t had
-    // time to add any nodes to it yet. But if a shadow dom host element is
-    // removed from the page and then re-inserted again then there _are_
-    // elements in there that need to be queued.
-    const { childNodes } = shadowRoot;
-    if (childNodes.length > 0) {
-      const records: Array<Record> = [
-        {
-          addedNodes: childNodes,
-          removedNodes: [],
-          attributeName: null,
-          target: shadowRoot,
-        },
-      ];
-      this.queueRecords(records);
-    }
-  }
-
-  // Note that shadow roots are not removed from `this.shadowRoots` when their
-  // host elements are removed, in case the host elements are inserted back into
-  // the page. If so, we need access to closed shadow roots again. Since
-  // `this.shadowRoots` is a `WeakMap`, items should disappear from it
-  // automatically as the host elements are garbage collected.
-  deactivateShadowRoot(root: ShadowRootData): void {
-    root.mutationObserver.disconnect();
-    root.resets.reset();
-    root.active = false;
-
-    const { childNodes } = root.shadowRoot;
-    if (childNodes.length > 0) {
-      const records: Array<Record> = [
-        {
-          addedNodes: [],
-          removedNodes: childNodes,
-          attributeName: null,
-          target: root.shadowRoot,
-        },
-      ];
-      this.queueRecords(records);
-    }
-  }
-
-  addOrRemoveElement(mutationType: MutationType, element: HTMLElement): void {
-    if (
-      element instanceof HTMLIFrameElement ||
-      element instanceof HTMLFrameElement
-    ) {
-      switch (mutationType) {
-        case "added":
-          this.frameIntersectionObserver.observe(element);
-          break;
-        case "removed":
-          this.frameIntersectionObserver.unobserve(element);
-          this.visibleFrames.delete(element); // Just to be sure.
-          break;
-        case "changed":
-          // Do nothing.
-          break;
-      }
-      return;
-    }
-
-    const type =
-      mutationType === "removed" ? undefined : this.getElementType(element);
-    if (type === undefined) {
-      if (mutationType !== "added") {
-        this.elements.delete(element);
-        // The element must not be removed from `elementsWithClickListeners`
-        // (if `mutationType === "removed"`), even
-        // though it might seem logical at first. But the element (or one of
-        // its parents) could temporarily be removed from the page and then be
-        // re-inserted. Then it would still have its click listener, but we
-        // wouldn’t know. So instead of removing `element` here a `WeakSet` is
-        // used, to avoid memory leaks. An example of this is the sortable
-        // table headings on Wikipedia:
-        // <https://en.wikipedia.org/wiki/Help:Sorting>
-        // this.elementsWithClickListeners.delete(element);
-      }
-    } else {
-      this.elements.set(element, type);
-    }
-
-    if (mutationType === "added") {
-      const root = this.shadowRoots.get(element);
-      if (root !== undefined) {
-        if (!root.active) {
-          // If an element has been removed and then re-inserted again, set up
-          // tracking of its shadow root again (if any). However, when
-          // `someElement.attachShadow()` is called, `someElement` might
-          // already have been in the queue. So if the tracking of the shadow
-          // root is already active, there’s no need to do it again.
-          this.setShadowRoot(root.shadowRoot);
-        }
-      } else if (element.shadowRoot !== null) {
-        // Just after the extension is installed or updated, we might have
-        // missed a bunch of `.attachShadow` calls. Luckily, we can still get
-        // _open_ shadow roots through the `.shadowRoot` property.
-        this.setShadowRoot(element.shadowRoot);
-      }
-    } else if (mutationType === "removed") {
-      const root = this.shadowRoots.get(element);
-      if (root !== undefined) {
-        this.deactivateShadowRoot(root);
-      }
-    }
-  }
-
-  flushQueue(deadline: Deadline): void {
-    const startQueueIndex = this.queue.index;
-
-    log(
-      "debug",
-      "ElementManager#flushQueue",
-      { length: this.queue.items.length, index: startQueueIndex },
-      { ...this.queue.items[startQueueIndex] }
-    );
-
-    for (; this.queue.index < this.queue.items.length; this.queue.index++) {
-      if (this.queue.index > startQueueIndex && deadline.timeRemaining() <= 0) {
-        this.requestIdleCallback();
-        return;
-      }
-
-      const item = this.queue.items[this.queue.index];
-
-      switch (item.type) {
-        // This case is really tricky as all of the loops need to be able to
-        // resume where they were during the last idle callback. That’s why we
-        // mutate stuff on the current item, saving the indexes for the next
-        // idle callback. Be careful not to cause duplicate work.
-        case "Records": {
-          const startRecordIndex = item.recordIndex;
-
-          for (; item.recordIndex < item.records.length; item.recordIndex++) {
-            if (
-              item.recordIndex > startRecordIndex &&
-              deadline.timeRemaining() <= 0
-            ) {
-              this.requestIdleCallback();
-              return;
-            }
-
-            const record = item.records[item.recordIndex];
-            const startAddedNodeIndex = item.addedNodeIndex;
-            const startRemovedNodeIndex = item.removedNodeIndex;
-
-            if (!item.removalsOnly) {
-              for (
-                ;
-                item.addedNodeIndex < record.addedNodes.length;
-                item.addedNodeIndex++
-              ) {
-                if (
-                  item.addedNodeIndex > startAddedNodeIndex &&
-                  deadline.timeRemaining() <= 0
-                ) {
-                  this.requestIdleCallback();
-                  return;
-                }
-
-                const element = record.addedNodes[item.addedNodeIndex];
-                let { children } = item;
-
-                if (children === undefined && element instanceof HTMLElement) {
-                  // When a streaming HTML chunk arrives, _all_ elements in it
-                  // will produce its own MutationRecord, even nested elements.
-                  // Parent elements come first. Since we do a
-                  // `element.querySelectorAll("*")` below, after processing the
-                  // first element we have already gone through that entire
-                  // subtree. So the next MutationRecord (for a child of the
-                  // first element) will be duplicate work. So if we’ve already
-                  // gone through an addition of an element in this queue,
-                  // simply skip to the next one.
-                  // When inserting elements with JavaScript, the number of
-                  // MutationRecords for an insert depends on how the code was
-                  // written. Every `.append()` on an element that is in the DOM
-                  // causes a record. But `.append()` on a non-yet-inserted
-                  // element does not. So we can’t simply skip the
-                  // `.querySelectorAll("*")` business.
-                  // It should be safe to keep the `.addedElements` set even
-                  // though the queue lives over time. If an already gone
-                  // through element is changed, that will cause removal or
-                  // attribute mutations, which will be run eventually.
-                  if (this.queue.addedElements.has(element)) {
-                    continue;
-                  }
-
-                  // In my testing on the single-page HTML specification (which
-                  // is huge!), `.getElementsByTagName("*")` is faster, but it’s
-                  // not like `.querySelectorAll("*")` is super slow. We can’t use
-                  // the former because it returns a live `HTMLCollection` which
-                  // mutates as the DOM mutates. If for example a bunch of nodes
-                  // are removed, `item.addedNodeIndex` could now be too far
-                  // ahead in the list, missing some added elements.
-                  children = element.querySelectorAll("*");
-                  item.children = children;
-
-                  this.addOrRemoveElement("added", element);
-                  this.queue.addedElements.add(element);
-
-                  if (deadline.timeRemaining() <= 0) {
-                    this.requestIdleCallback();
-                    return;
-                  }
-                }
-
-                if (children !== undefined && children.length > 0) {
-                  const startChildIndex = item.childIndex;
-                  for (; item.childIndex < children.length; item.childIndex++) {
-                    if (
-                      item.childIndex > startChildIndex &&
-                      deadline.timeRemaining() <= 0
-                    ) {
-                      this.requestIdleCallback();
-                      return;
-                    }
-                    const child = children[item.childIndex];
-                    if (!this.queue.addedElements.has(child)) {
-                      this.addOrRemoveElement("added", child);
-                      this.queue.addedElements.add(child);
-                    }
-                  }
-                }
-
-                item.childIndex = 0;
-                item.children = undefined;
-              }
-            }
-
-            for (
-              ;
-              item.removedNodeIndex < record.removedNodes.length;
-              item.removedNodeIndex++
-            ) {
-              if (
-                item.removedNodeIndex > startRemovedNodeIndex &&
-                deadline.timeRemaining() <= 0
-              ) {
-                this.requestIdleCallback();
-                return;
-              }
-
-              const element = record.removedNodes[item.removedNodeIndex];
-              let { children } = item;
-
-              if (children === undefined && element instanceof HTMLElement) {
-                children = element.querySelectorAll("*");
-                item.children = children;
-                this.addOrRemoveElement("removed", element);
-                this.queue.addedElements.delete(element);
-                if (deadline.timeRemaining() <= 0) {
-                  this.requestIdleCallback();
-                  return;
-                }
-              }
-
-              if (children !== undefined && children.length > 0) {
-                const startChildIndex = item.childIndex;
-                for (; item.childIndex < children.length; item.childIndex++) {
-                  if (
-                    item.childIndex > startChildIndex &&
-                    deadline.timeRemaining() <= 0
-                  ) {
-                    this.requestIdleCallback();
-                    return;
-                  }
-                  const child = children[item.childIndex];
-                  this.addOrRemoveElement("removed", child);
-                  // The same element might be added, removed and then added
-                  // again, all in the same queue. So unmark it as already gone
-                  // through so it can be re-added again.
-                  this.queue.addedElements.delete(child);
-                }
-              }
-
-              item.childIndex = 0;
-              item.children = undefined;
-            }
-
-            item.addedNodeIndex = 0;
-            item.removedNodeIndex = 0;
-
-            if (!item.removalsOnly && record.attributeName !== null) {
-              const element = record.target;
-              if (element instanceof HTMLElement) {
-                this.addOrRemoveElement("changed", element);
-              }
-            }
-          }
-          break;
-        }
-
-        case "ClickableChanged": {
-          const element = item.target;
-          if (element instanceof HTMLElement) {
-            if (item.clickable) {
-              this.elementsWithClickListeners.add(element);
-            } else {
-              this.elementsWithClickListeners.delete(element);
-            }
-            this.addOrRemoveElement("changed", element);
-          }
-          break;
-        }
-      }
-    }
-
-    this.queue = makeEmptyQueue();
-    this.removalObserver.disconnect();
-    log("debug", "ElementManager#flushQueue", "Empty queue.");
   }
 
   getVisibleElements(
@@ -1033,7 +218,12 @@ export default class ElementManager {
     viewports: Array<Box>,
     time: TimeTracker,
     passedCandidates?: Array<HTMLElement>
-  ): [Array<VisibleElement | undefined>, number] {
+  ): {
+    elements: Array<VisibleElement | undefined>;
+    frames: Array<HTMLFrameElement | HTMLIFrameElement>;
+    shadowRoots: Array<ShadowRoot>;
+    timeLeft: number;
+  } {
     const startTime = Date.now();
 
     const isUpdate = passedCandidates !== undefined;
@@ -1041,39 +231,40 @@ export default class ElementManager {
       isUpdate ? " (update)" : ""
     }`;
 
-    time.start("flush queues");
-
-    const injectedNeedsFlush = this.injectedHasQueue;
-
-    if (injectedNeedsFlush) {
-      log("log", prefix, "flush injected");
-      this.sendInjectedEvent(FLUSH_EVENT);
-    }
-
-    this.onMutation(this.mutationObserver.takeRecords());
-
-    // If `injectedNeedsFlush` then `this.queue` will be modified, so check the
-    // length _after_ flushing injected.ts.
-    const needsFlush = this.queue.items.length > 0;
-
-    if (needsFlush) {
-      log("log", prefix, "flush queue", this.queue);
-      this.flushQueue(infiniteDeadline);
-    }
-
     const candidates =
       passedCandidates !== undefined
         ? passedCandidates
-        : types === "selectable"
-        ? this.getAllElements(document)
-        : this.elements.keys();
+        : this.getAllElements(document);
     const range = document.createRange();
     const deduper = new Deduper();
+
+    const frames: Array<HTMLFrameElement | HTMLIFrameElement> = [];
+    const shadowRoots: Array<ShadowRoot> = [];
 
     const maybeResults: Array<Rejected | VisibleElement> = Array.from(
       candidates,
       (element) => {
         time.start("loop:start");
+
+        const shadowRoot = getShadowRoot(element);
+        if (shadowRoot !== null) {
+          shadowRoots.push(shadowRoot);
+        }
+
+        if (
+          element instanceof HTMLIFrameElement ||
+          element instanceof HTMLFrameElement
+        ) {
+          if (this.frameIsVisible(viewports, element)) {
+            frames.push(element);
+          }
+          return {
+            isRejected: true,
+            debug: {
+              reason: "frame",
+            },
+          };
+        }
 
         const duration = Date.now() - startTime;
         if (duration > t.MAX_DURATION.value) {
@@ -1091,7 +282,7 @@ export default class ElementManager {
         const type: ElementType | undefined =
           types === "selectable"
             ? this.getElementTypeSelectable(element)
-            : this.elements.get(element);
+            : this.getElementType(element);
 
         if (type === undefined) {
           return {
@@ -1204,7 +395,6 @@ export default class ElementManager {
           element,
           type,
           measurements,
-          hasClickListener: this.elementsWithClickListeners.has(element),
         };
 
         time.start("loop:dedupe");
@@ -1239,54 +429,46 @@ export default class ElementManager {
     );
 
     const timeLeft = t.MAX_DURATION.value - (Date.now() - startTime);
-    return [results, timeLeft];
+    return { elements: results, frames, shadowRoots, timeLeft };
   }
 
-  getVisibleFrames(
-    viewports: Array<Box>
-  ): Array<HTMLFrameElement | HTMLIFrameElement> {
-    // In theory this might need flushing, but in practice this method is always
-    // called _after_ `getVisibleElements`, so everything should already be
-    // flushed.
-    return Array.from(this.visibleFrames).flatMap((element) => {
-      if (
-        // Needed on reddit.com. There's a Google Ads iframe where
-        // `contentWindow` is null.
-        element.contentWindow === null
-      ) {
-        return [];
-      }
+  frameIsVisible(
+    viewports: Array<Box>,
+    element: HTMLFrameElement | HTMLIFrameElement
+  ): boolean {
+    if (
+      // Needed on reddit.com. There's a Google Ads iframe where
+      // `contentWindow` is null.
+      element.contentWindow === null
+    ) {
+      return false;
+    }
 
-      const rect = element.getBoundingClientRect();
-      const box = getVisibleBox(rect, viewports);
+    const rect = element.getBoundingClientRect();
+    const box = getVisibleBox(rect, viewports);
 
-      // Frames are slow to visit. Gmail has ~10 weird frames that are super
-      // small. Not sure what they do. But not visiting those saves around ~80ms
-      // on my machine.
-      if (
-        box === undefined ||
-        box.width < t.MIN_SIZE_FRAME.value ||
-        box.height < t.MIN_SIZE_FRAME.value
-      ) {
-        return [];
-      }
+    // Frames are slow to visit. Gmail has ~10 weird frames that are super
+    // small. Not sure what they do. But not visiting those saves around ~80ms
+    // on my machine.
+    if (
+      box === undefined ||
+      box.width < t.MIN_SIZE_FRAME.value ||
+      box.height < t.MIN_SIZE_FRAME.value
+    ) {
+      return false;
+    }
 
-      const elementsAtPoint = getElementsFromPoint(
-        element,
-        Math.round(rect.x + rect.width / 2),
-        Math.round(rect.y + rect.height / 2)
-      );
+    const elementsAtPoint = getElementsFromPoint(
+      element,
+      Math.round(rect.x + rect.width / 2),
+      Math.round(rect.y + rect.height / 2)
+    );
 
-      // Make sure that the frame is visible – for example, not `visibility:
-      // hidden`. Frames are generally quite large and might be partially
-      // covered at different spots, but we can’t know if those spots cover
-      // links or not.
-      if (!elementsAtPoint.includes(element)) {
-        return [];
-      }
-
-      return element;
-    });
+    // Make sure that the frame is visible – for example, not `visibility:
+    // hidden`. Frames are generally quite large and might be partially
+    // covered at different spots, but we can’t know if those spots cover
+    // links or not.
+    return elementsAtPoint.includes(element);
   }
 
   getElementType(element: HTMLElement): ElementType | undefined {
@@ -1356,8 +538,6 @@ export default class ElementManager {
         }
 
         if (
-          hasClickListenerProp(element) ||
-          this.elementsWithClickListeners.has(element) ||
           Array.from(t.ATTRIBUTES_CLICKABLE.value).some((attr) =>
             element.hasAttribute(attr)
           )
@@ -1383,7 +563,7 @@ export default class ElementManager {
     // A shadow host element usually has 0 children, but it _can_ have children,
     // although they are never displayed. So it never makes sense to consider
     // shadow hosts selectable.
-    if (isDisabled(element) || this.shadowRoots.has(element)) {
+    if (isDisabled(element) || getShadowRoot(element) !== null) {
       return undefined;
     }
 
@@ -1441,20 +621,6 @@ export default class ElementManager {
   }
 }
 
-type Queue<T> = {
-  items: Array<T>;
-  index: number;
-  addedElements: Set<HTMLElement>;
-};
-
-function makeEmptyQueue<T>(): Queue<T> {
-  return {
-    items: [],
-    index: 0,
-    addedElements: new Set(),
-  };
-}
-
 // Attempt to remove hints that do the same thing as some other element
 // (`<label>`–`<input>` pairs) or hints that are most likely false positives
 // (`<div>`s with click listeners wrapping a `<button>`).
@@ -1504,14 +670,10 @@ class Deduper {
         }
       } else {
         // Otherwise keep the best of the worst.
-        const sorted = bad.slice().sort((a, b) =>
-          // Prefer elements with click listeners.
-          a.hasClickListener && !b.hasClickListener
-            ? -1
-            : !a.hasClickListener && b.hasClickListener
-            ? 1
-            : // Then, prefer elements with higher weight.
-              b.measurements.weight - a.measurements.weight
+        const sorted = bad.slice().sort(
+          (a, b) =>
+            // Prefer elements with higher weight.
+            b.measurements.weight - a.measurements.weight
         );
         for (const { element: badElement } of sorted.slice(1)) {
           this.rejected.add(badElement);
@@ -2177,27 +1339,6 @@ function isWithin(point: Point, box: Box): boolean {
   );
 }
 
-function replaceConstants(code: string): string {
-  return code.replace(
-    RegExp(`\\b(${Object.keys(constants).join("|")})\\b`, "g"),
-    (name) => constants[name as keyof typeof constants]
-  );
-}
-
-function hasClickListenerProp(element: HTMLElement): boolean {
-  // Adding a `onclick="..."` attribute in HTML automatically sets
-  // `.onclick` of the element to a function. But in Chrome, `.onclick`
-  // is `undefined` when inspected from a content script, so we need to
-  // use `.hasAttribute` instead. That works, except in rare edge cases
-  // where `.onclick = null` is set afterwards (the attribute string
-  // will remain but the listener will be gone).
-  return CLICKABLE_EVENT_PROPS.some((prop) =>
-    BROWSER === "chrome"
-      ? element.hasAttribute(prop)
-      : typeof element[prop as keyof HTMLElement] === "function"
-  );
-}
-
 function getXY(passedBox: Box | ClientRect): { x: number; y: number } {
   // Chrome and Firefox _do_ support `.x` and `.y` on ClientRects (aka
   // DOMRects), but TypeScript does not include them.
@@ -2265,18 +1406,10 @@ function isDisabled(element: HTMLElement): boolean {
   return element.disabled === true;
 }
 
-// If `event` originates from an open shadow root, `event.target` is the same as
-// `shadowRoot.host`, while `event.composedPath()[0]` is the actual element that
-// the event came from.
-function getTarget(event: Event): EventTarget {
-  const path = event.composedPath();
-  return path.length > 0 ? path[0] : (event.target as EventTarget);
-}
-
-function mutationObserve(mutationObserver: MutationObserver, node: Node): void {
-  mutationObserver.observe(node, {
-    childList: true,
-    subtree: true,
-    attributeFilter: Array.from(t.ATTRIBUTES_MUTATION.value),
-  });
+function getShadowRoot(element: Element): ShadowRoot | null {
+  return element instanceof HTMLElement
+    ? BROWSER === "firefox"
+      ? element.openOrClosedShadowRoot
+      : browser.dom.openOrClosedShadowRoot(element)
+    : null;
 }

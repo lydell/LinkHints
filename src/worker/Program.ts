@@ -93,10 +93,9 @@ export default class WorkerProgram {
 
   resets = new Resets();
 
-  elementManager = new ElementManager({
-    onMutation: this.onMutation.bind(this),
-    onDocumentWrite: this.addWindowListeners.bind(this),
-  });
+  elementManager = new ElementManager();
+
+  mutationObserver = new MutationObserver(this.onMutation.bind(this));
 
   async start(): Promise<void> {
     this.resets.add(
@@ -107,7 +106,6 @@ export default class WorkerProgram {
       )
     );
     this.addWindowListeners();
-    await this.elementManager.start();
 
     this.markTutorial();
 
@@ -127,7 +125,6 @@ export default class WorkerProgram {
   stop(): void {
     log("log", "WorkerProgram#stop");
     this.resets.reset();
-    this.elementManager.stop();
     this.oneTimeWindowMessageToken = undefined;
     this.suppressNextKeyup = undefined;
     this.clearCurrent();
@@ -782,16 +779,17 @@ export default class WorkerProgram {
   ): void {
     const time = new TimeTracker();
 
-    const [elementsWithNulls, timeLeft]: [
-      Array<VisibleElement | undefined>,
-      number
-    ] = this.elementManager.getVisibleElements(types, viewports, time);
+    const {
+      elements: elementsWithNulls,
+      frames,
+      shadowRoots,
+      timeLeft,
+    } = this.elementManager.getVisibleElements(types, viewports, time);
     const elements = elementsWithNulls.flatMap((elementData) =>
       elementData === undefined ? [] : elementData
     );
 
     time.start("frames");
-    const frames = this.elementManager.getVisibleFrames(viewports);
     for (const frame of frames) {
       if (frame.contentWindow !== null) {
         const message: FrameMessage = {
@@ -827,6 +825,15 @@ export default class WorkerProgram {
       words: [],
       waitId: { tag: "NotWaiting" },
     };
+
+    const options = {
+      childList: true,
+      subtree: true,
+    };
+    this.mutationObserver.observe(document, options);
+    for (const shadowRoot of shadowRoots) {
+      this.mutationObserver.observe(shadowRoot, options);
+    }
   }
 
   updateVisibleElements({
@@ -836,13 +843,12 @@ export default class WorkerProgram {
     current: CurrentElements;
     oneTimeWindowMessageToken: string | undefined;
   }): void {
-    const [elements, timeLeft]: [Array<VisibleElement | undefined>, number] =
-      this.elementManager.getVisibleElements(
-        current.types,
-        current.viewports,
-        new TimeTracker(),
-        current.elements.map(({ element }) => element)
-      );
+    const { elements, timeLeft } = this.elementManager.getVisibleElements(
+      current.types,
+      current.viewports,
+      new TimeTracker(),
+      current.elements.map(({ element }) => element)
+    );
 
     const { words } = current;
 
@@ -1015,6 +1021,7 @@ export default class WorkerProgram {
       }
       this.current = undefined;
     }
+    this.mutationObserver.disconnect();
   }
 }
 
@@ -1336,7 +1343,7 @@ function makeElementReports(
 }
 
 function visibleElementToElementReport(
-  { element, type, measurements, hasClickListener }: VisibleElement,
+  { element, type, measurements }: VisibleElement,
   { index, textContent }: { index: number; textContent: boolean }
 ): ElementReport {
   const text = textContent
@@ -1357,7 +1364,6 @@ function visibleElementToElementReport(
     textContent,
     textWeight: getTextWeight(text, measurements.weight),
     isTextInput: isTextInput(element),
-    hasClickListener,
     hintMeasurements: measurements,
   };
 }
