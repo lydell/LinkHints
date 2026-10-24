@@ -252,30 +252,6 @@ function TweakableField({
         );
       }
       break;
-
-    case "Regex":
-      if (defaultValue.type === "Regex") {
-        return (
-          <Field
-            {...fieldProps}
-            render={({ id }) => (
-              <TextInput
-                id={id}
-                style={{ width: "100%" }}
-                savedValue={value.value.source}
-                normalize={(newValue) => {
-                  const trimmed = newValue.trim();
-                  return trimmed === "" ? defaultValue.value.source : trimmed;
-                }}
-                save={(newValue) => {
-                  save(fullKey, newValue);
-                }}
-              />
-            )}
-          />
-        );
-      }
-      break;
   }
 
   return (
@@ -317,11 +293,7 @@ export function getTweakableExport(): Record<string, unknown> {
           ? [
               [
                 `${DEBUG_PREFIX}${tMeta.namespace}.${key}`,
-                value instanceof Set
-                  ? Array.from(value)
-                  : value instanceof RegExp
-                  ? value.source
-                  : value,
+                value instanceof Set ? Array.from(value) : value,
               ],
             ]
           : [];
