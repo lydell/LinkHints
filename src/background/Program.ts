@@ -2386,7 +2386,6 @@ function makeEmptyTabState(tabId: number | undefined): TabState {
 
 const CLICK_TYPES: ElementTypes = [
   "clickable",
-  "clickable-event",
   "sometimes-clickable",
   "link",
   "textarea",

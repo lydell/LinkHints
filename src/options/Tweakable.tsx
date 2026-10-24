@@ -229,25 +229,6 @@ function TweakableField({
       }
       break;
 
-    case "ElementTypeSet":
-      if (defaultValue.type === "ElementTypeSet") {
-        return (
-          <Field
-            {...fieldProps}
-            render={({ id }) => (
-              <StringSetEditor
-                id={id}
-                savedValue={new Set(value.value)}
-                save={(newValue) => {
-                  save(fullKey, normalizeStringArray(newValue));
-                }}
-              />
-            )}
-          />
-        );
-      }
-      break;
-
     case "SelectorString":
       if (defaultValue.type === "SelectorString") {
         return (

@@ -7,7 +7,6 @@ import {
   string,
 } from "tiny-decoders";
 
-import { ElementType } from "./hints";
 import {
   addListener,
   decode,
@@ -38,11 +37,6 @@ type StringSet = {
   value: Set<string>;
 };
 
-type ElementTypeSet = {
-  type: "ElementTypeSet";
-  value: Set<ElementType>;
-};
-
 type SelectorString = {
   type: "SelectorString";
   value: string;
@@ -55,7 +49,6 @@ type Regex = {
 
 export type TweakableValue =
   | Bool
-  | ElementTypeSet
   | Regex
   | SelectorString
   | StringSet
@@ -97,13 +90,6 @@ export function unsignedFloat(value: number): UnsignedFloat {
 export function stringSet(value: Set<string>): StringSet {
   return {
     type: "StringSet",
-    value,
-  };
-}
-
-export function elementTypeSet(value: Set<ElementType>): ElementTypeSet {
-  return {
-    type: "ElementTypeSet",
     value,
   };
 }
@@ -189,19 +175,6 @@ export function tweakable(
               value: decoded,
             };
             changed[key] = !equalStringSets(decoded, original.value);
-            break;
-          }
-
-          case "ElementTypeSet": {
-            const decoded = decode(StringSet(ElementType), value);
-            mapping[key] = {
-              type: "ElementTypeSet",
-              value: decoded,
-            };
-            changed[key] = !equalStringSets(
-              new Set(decoded),
-              new Set(original.value)
-            );
             break;
           }
 

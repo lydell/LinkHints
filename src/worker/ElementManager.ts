@@ -14,13 +14,11 @@ import {
   LAST_NON_WHITESPACE,
   log,
   NON_WHITESPACE,
-  partition,
   SKIP_TEXT_ELEMENTS,
   walkTextNodes,
 } from "../shared/main";
 import type { Durations, Stats, TimeTracker } from "../shared/perf";
 import {
-  elementTypeSet,
   regex,
   selectorString,
   stringSet,
@@ -29,37 +27,12 @@ import {
   unsignedInt,
 } from "../shared/tweakable";
 
-const ATTRIBUTES_CLICKABLE = new Set<string>([
-  // These are supposed to be used with a `role` attribute. In some GitHub
-  // dropdowns some items only have this attribute hinting that they are
-  // clickable, though.
-  "aria-checked",
-  "aria-selected",
-  // Ember.
-  "data-ember-action",
-  // Bootstrap.
-  "data-dismiss",
-  // Twitter.
-  "data-permalink-path",
-  "data-image-url",
-]);
-
 export const t = {
   // If `.getVisibleElements` is taking too long, skip remaining elements.
   // Chrome’s implementation of `document.elementFromPoint` is not optimized for
   // elements with thousands of children, which is rare in practice but present
   // in the link-monster demo.
   MAX_DURATION: unsignedInt(10e3),
-
-  ELEMENT_TYPES_LOW_QUALITY: elementTypeSet(new Set(["clickable-event"])),
-
-  // Give worse hints to selectable frames. They are usually very large by
-  // nature, but not that commonly used. Also give worse hints to elements with
-  // click listeners only. They often wrap text inputs, covering the hint for
-  // the input.
-  ELEMENT_TYPES_WORSE: elementTypeSet(
-    new Set(["clickable-event", "selectable"])
-  ),
 
   // Elements this many pixels high or taller always get their hint placed at the
   // very left edge.
@@ -72,10 +45,6 @@ export const t = {
   // and due to how floats work it then needs to come _before_ the label in DOM
   // order. This avoids targeting such text.
   MAX_HINT_X_PERCENTAGE_OF_WIDTH: unsignedFloat(0.75),
-
-  // Maximum area for elements with only click listeners. Elements larger than
-  // this are most likely not clickable, and only used for event delegation.
-  MAX_CLICKABLE_EVENT_AREA: unsignedFloat(1e6), // px
 
   PROTOCOLS_LINK: stringSet(
     new Set(
@@ -142,8 +111,6 @@ export const t = {
   MIN_SIZE_FRAME: unsignedFloat(6), // px
   MIN_SIZE_TEXT_RECT: unsignedFloat(2), // px
   MIN_SIZE_ICON: unsignedFloat(10), // px
-
-  ATTRIBUTES_CLICKABLE: stringSet(ATTRIBUTES_CLICKABLE),
 
   // Find actual images as well as icon font images. Matches for example “Icon”,
   // “glyphicon”, “fa” and “fa-thumbs-up” but not “face or “alfa”.
@@ -521,14 +488,6 @@ export default class ElementManager {
           return "clickable";
         }
 
-        if (
-          Array.from(t.ATTRIBUTES_CLICKABLE.value).some((attr) =>
-            element.hasAttribute(attr)
-          )
-        ) {
-          return "clickable-event";
-        }
-
         // Match sometimes clickable elements last so that such elements with
         // click listeners are matched as clickable.
         switch (element.localName) {
@@ -606,11 +565,8 @@ export default class ElementManager {
 }
 
 // Attempt to remove hints that do the same thing as some other element
-// (`<label>`–`<input>` pairs) or hints that are most likely false positives
-// (`<div>`s with click listeners wrapping a `<button>`).
+// (`<label>`–`<input>` pairs).
 class Deduper {
-  positionMap = new Map<string, Array<VisibleElement>>();
-
   rejected = new Set<HTMLElement>();
 
   add(visibleElement: VisibleElement): void {
@@ -623,60 +579,11 @@ class Deduper {
         this.rejected.add(label);
       }
     }
-
-    const key = hintPositionKey(visibleElement.measurements);
-    const elements = this.positionMap.get(key);
-
-    if (elements === undefined) {
-      this.positionMap.set(key, [visibleElement]);
-      return;
-    }
-
-    elements.push(visibleElement);
-
-    const [bad, good] = partition(elements, ({ type }) =>
-      t.ELEMENT_TYPES_LOW_QUALITY.value.has(type)
-    );
-
-    // If hints are positioned in the exact same spot, reject those of low
-    // quality (for example those that only have click listeners and nothing
-    // else) since they are likely just noise. Many `<button>`s and `<a>`s on
-    // Twitter and Gmail are wrapped in `<div>`s with click listeners. And on
-    // GitHub there are dropdown menus near the top where the hint for the
-    // `<summary>` elements that open them are covered by the hint for a
-    // `<details>` element with a click listener that doesn't do anything when
-    // clicked.
-    if (bad.length > 0) {
-      if (good.length > 0) {
-        // If there are high quality elements, reject all low quality ones.
-        for (const { element: badElement } of bad) {
-          this.rejected.add(badElement);
-        }
-      } else {
-        // Otherwise keep the best of the worst.
-        const sorted = bad.slice().sort(
-          (a, b) =>
-            // Prefer elements with higher weight.
-            b.measurements.weight - a.measurements.weight
-        );
-        for (const { element: badElement } of sorted.slice(1)) {
-          this.rejected.add(badElement);
-        }
-      }
-    }
   }
 
   rejects({ element }: VisibleElement): boolean {
     return this.rejected.has(element);
   }
-}
-
-function hintPositionKey(measurements: HintMeasurements): string {
-  return [
-    Math.round(measurements.x).toString(),
-    Math.round(measurements.y).toString(),
-    measurements.align,
-  ].join(",");
 }
 
 function getMeasurements(
@@ -703,22 +610,6 @@ function getMeasurements(
   // In that case, use the "empty" ones after all. Floated children is handled
   // further below.
   const rects = filteredRects.length > 0 ? filteredRects : allRects;
-
-  // Ignore elements with only click listeners that are really large. These are
-  // most likely not clickable, and only used for event delegation.
-  time.start("measurements:large-clickable");
-  if (elementType === "clickable-event" && rects.length === 1) {
-    if (area(rects[0]) > t.MAX_CLICKABLE_EVENT_AREA.value) {
-      return {
-        isRejected: true,
-        debug: {
-          reason: "element with only click listeners that is really large",
-          rect: rects[0],
-          max: t.MAX_CLICKABLE_EVENT_AREA.value,
-        },
-      };
-    }
-  }
 
   time.start("measurements:offsets");
   const [offsetX, offsetY] = viewports.reduceRight(
@@ -1361,11 +1252,9 @@ function hintWeight(
   // Use logarithms too make the difference between small and large elements
   // smaller. Instead of an “image card” being 10 times heavier than a
   // navigation link, it’ll only be about 3 times heavier. Give worse hints to
-  // some types by using a logarithm with a higher base. A tall element (1080px)
+  // selectable elements by using a logarithm with a higher base. A tall element (1080px)
   // gets a weight slightly smaller than that of a small link (12px high).
-  const lg = t.ELEMENT_TYPES_WORSE.value.has(elementType)
-    ? Math.log10
-    : Math.log2;
+  const lg = elementType === "selectable" ? Math.log10 : Math.log2;
 
   return Math.max(1, lg(weight));
 }

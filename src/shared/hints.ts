@@ -2,7 +2,6 @@ import { array, multi, stringUnion } from "tiny-decoders";
 
 export type ElementType = ReturnType<typeof ElementType>;
 export const ElementType = stringUnion({
-  "clickable-event": null,
   clickable: null,
   "sometimes-clickable": null, // <label>, <details>, <summary>
   link: null,
