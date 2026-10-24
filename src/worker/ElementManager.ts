@@ -452,17 +452,9 @@ export default class ElementManager {
         return element instanceof HTMLInputElement && element.type !== "hidden"
           ? "clickable"
           : undefined;
-      // Twitter and DuckDuckGo have useless click handlers on the `<form>`
-      // around their search inputs, whose hints end up below the hint of the
-      // input. It feels like `<form>`s are never relevant to click, so exclude
-      // them.
-      case "form":
-        return undefined;
       case "textarea":
         return "textarea";
       default: {
-        const document = element.ownerDocument;
-
         // Even `<html>` and `<body>` can be contenteditable. That trumps all
         // the below types.
         // Note: For SVG elements, `.contentEditable` is `undefined`.
@@ -471,12 +463,6 @@ export default class ElementManager {
           !t.VALUES_NON_CONTENTEDITABLE.value.has(element.contentEditable)
         ) {
           return "textarea";
-        }
-
-        // `<html>` and `<body>` might have click listeners or role attributes
-        // etc., but we never want hints for them.
-        if (element === document.documentElement || element === document.body) {
-          return undefined;
         }
 
         const role = element.getAttribute("role");
