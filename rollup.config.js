@@ -317,10 +317,6 @@ function makeGlobals() {
     META_TUTORIAL: JSON.stringify(config.meta.tutorial),
     META_VERSION: JSON.stringify(config.meta.version),
     PROD: JSON.stringify(PROD),
-    // Performance.
-    " instanceof Text": "?.nodeType === 3",
-    " instanceof HTMLAnchorElement": '?.localName === "a"',
-    " instanceof HTMLInputElement": '?.localName === "input"',
     // Silence the “Unsafe assignment to innerHTML” warning from `web-ext lint`.
     // This piece of code comes from Preact. Note that this disables the
     // `dangerouslySetInnerHTML` feature.
