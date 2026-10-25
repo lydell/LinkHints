@@ -19,6 +19,7 @@ import {
 } from "../shared/main";
 import type { Durations, Stats, TimeTracker } from "../shared/perf";
 import {
+  regex,
   selectorString,
   stringSet,
   tweakable,
@@ -116,6 +117,10 @@ export const t = {
   SELECTOR_IMAGE: selectorString(
     "img, svg, [class*='icon' i], [class~='fa'], [class^='fa-'], [class*=' fa-']"
   ),
+
+  // `cm-` and `ͼ` are from CodeMirror. https://codemirror.net/6/
+  // `mtk` is from the Monaco editor. https://www.typescriptlang.org/play
+  REGEX_CLICKABLE_CLASS: regex(/\bcm-|ͼ|\bmtk/u),
 };
 
 export const tMeta = tweakable("ElementManager", t);
@@ -460,6 +465,10 @@ export default class ElementManager {
 
         const role = element.getAttribute("role");
         if (role !== null && t.ROLES_CLICKABLE.value.has(role)) {
+          return "clickable";
+        }
+
+        if (t.REGEX_CLICKABLE_CLASS.value.test(element.className)) {
           return "clickable";
         }
 
