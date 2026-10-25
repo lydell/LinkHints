@@ -482,6 +482,13 @@ export default class ElementManager {
           return "clickable";
         }
 
+        // LinkHints does not support dragging things, but `draggable` sometimes
+        // also indicates that the element is clickable, such as the email lists
+        // on mail.one.com. (This also matches `draggable="false"` on purpose.)
+        if (element.hasAttribute("draggable")) {
+          return "clickable";
+        }
+
         // Match sometimes clickable elements last so that such elements with
         // click listeners are matched as clickable.
         switch (element.localName) {
