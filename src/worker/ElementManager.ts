@@ -120,7 +120,12 @@ export const t = {
 
   // `cm-` and `ͼ` are from CodeMirror. https://codemirror.net/6/
   // `mtk` is from the Monaco editor. https://www.typescriptlang.org/play
-  REGEX_CLICKABLE_CLASS: regex(/\bcm-|ͼ|\bmtk/u),
+  // `btn` and `button` are used by many sites for buttons (which sometimes are inaccessible).
+  REGEX_CLICKABLE_CLASS: regex(/\bcm-|ͼ|\bmtk|btn|button/u),
+  // Avoid matching things like `.button-icon` inside buttons.
+  SELECTOR_CLICKABLE_CLASS_EXCEPTIONS: selectorString(
+    "a, button, [class*='btn'], [class*='button']"
+  ),
 };
 
 export const tMeta = tweakable("ElementManager", t);
@@ -470,7 +475,10 @@ export default class ElementManager {
           return "clickable";
         }
 
-        if (t.REGEX_CLICKABLE_CLASS.value.test(element.className)) {
+        if (
+          t.REGEX_CLICKABLE_CLASS.value.test(element.className) &&
+          element.closest(t.SELECTOR_CLICKABLE_CLASS_EXCEPTIONS.value) === null
+        ) {
           return "clickable";
         }
 
