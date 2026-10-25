@@ -440,14 +440,16 @@ export default class ElementManager {
 
     switch (element.localName) {
       case "a":
-        return getLinkElementType(element as HTMLAnchorElement);
+        return element instanceof HTMLAnchorElement
+          ? getLinkElementType(element)
+          : undefined;
       case "button":
       case "select":
       case "audio":
       case "video":
         return "clickable";
       case "input":
-        return (element as HTMLInputElement).type !== "hidden"
+        return element instanceof HTMLInputElement && element.type !== "hidden"
           ? "clickable"
           : undefined;
       case "textarea":
@@ -511,7 +513,7 @@ export default class ElementManager {
       case "video":
         return "clickable";
       case "input":
-        return (element as HTMLInputElement).type !== "hidden"
+        return element instanceof HTMLInputElement && element.type !== "hidden"
           ? "clickable"
           : undefined;
       case "canvas":
