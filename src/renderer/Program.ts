@@ -29,6 +29,7 @@ import {
   fireAndForget,
   getViewport,
   log,
+  portConnection,
   Resets,
   setStyles,
 } from "../shared/main";
@@ -60,7 +61,11 @@ export default class RendererProgram {
 
   enteredText = "";
 
+  renderGeneration = 0;
+
   resets = new Resets();
+
+  connection: ReturnType<typeof portConnection> | undefined = undefined;
 
   shruggieElement: HTMLElement;
 
@@ -114,7 +119,6 @@ export default class RendererProgram {
 
     const container = document.createElement("div");
     // Enable popover mode, allowing `.showPopover()` to be called later.
-    // @ts-expect-error This property is missing in the TypeScript version we use.
     container.popover = "manual";
     container.id = CONTAINER_ID;
     setStyles(container, CONTAINER_STYLES);
@@ -123,7 +127,10 @@ export default class RendererProgram {
     // into this shadow root, which is a small optimization. (The override of
     // `.attachShadow` in injected.ts does not apply to code running in the
     // extension context, only in the page context).
-    const shadowRoot = container.attachShadow({ mode: "closed" });
+    // In development, use "open" for testing accessibility via playwright.
+    const shadowRoot = container.attachShadow({
+      mode: PROD ? "closed" : "open",
+    });
 
     const root = document.createElement("div");
     root.className = ROOT_CLASS;
@@ -143,11 +150,18 @@ export default class RendererProgram {
     };
   }
 
+  lifecycleGeneration = 0;
+
+  running = false;
+
   async start(): Promise<void> {
+    const generation = ++this.lifecycleGeneration;
+    this.running = true;
     // This is useful during development. If reloading the extension during
     // hints mode, the old hints will be removed as soon as the new version
     // starts.
     this.unrender();
+    this.removeStaleContainers();
 
     this.resets.add(
       addListener(
@@ -186,23 +200,28 @@ export default class RendererProgram {
       return;
     }
 
-    // In Chrome, content scripts continue to live after the extension has been
-    // disabled, uninstalled or reloaded. A way to detect this is to make a
-    // `Port` and listen for `onDisconnect`. Then one can run some cleanup to
-    // make the effectively disable the script.
-    // In Firefox, content scripts are nuked when uninstalling. `onDisconnect`
-    // never runs. Hopefully this changes some day, since we’d ideally want to
-    // clean up injected.ts. There does not seem to be any good way of running
-    // cleanups when a WebExtension is disabled in Firefox. See:
-    // <bugzil.la/1223425>
-    browser.runtime.connect().onDisconnect.addListener(() => {
+    if (generation === this.lifecycleGeneration) {
+      this.connect();
+    }
+  }
+
+  connect(): void {
+    if (!this.running) {
+      return;
+    }
+    this.connection ??= portConnection("renderer", () => {
       this.stop();
     });
+    this.connection.connect();
   }
 
   stop(): void {
+    this.running = false;
+    this.lifecycleGeneration += 1;
     log("log", "RendererProgram#stop");
     this.resets.reset();
+    this.connection?.disconnect();
+    this.connection = undefined;
     this.unrender();
   }
 
@@ -233,6 +252,7 @@ export default class RendererProgram {
 
     switch (message.type) {
       case "StateSync": {
+        this.connect();
         const newCSS = `${CSS}\n\n${message.css}`;
         const changedCSS = this.css.text !== newCSS;
         this.css.text = newCSS;
@@ -392,6 +412,7 @@ export default class RendererProgram {
 
     time.start("prepare");
     this.unrender();
+    const generation = this.renderGeneration;
     const viewport = getViewport();
     const { root, shadowRoot } = this.container;
 
@@ -405,8 +426,6 @@ export default class RendererProgram {
       // `.showPopover()` shipped in Firefox 125, released 2024-04-16.
       // At the time of writing (2024-09-03) that was a bit too recent to be
       // required, so we use `?.` to only call it if available.
-      // @ts-expect-error This method is missing in the TypeScript version we use.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-call
       this.container.element.showPopover?.();
     }
 
@@ -517,6 +536,9 @@ export default class RendererProgram {
 
     time.start("waitUntilBeforeNextRepaint 1");
     await waitUntilBeforeNextRepaint();
+    if (generation !== this.renderGeneration) {
+      return;
+    }
     const firstPaintTimestamp = Date.now();
 
     time.start("move inside 2");
@@ -524,6 +546,9 @@ export default class RendererProgram {
     // more (but not a full ~16ms frame) to let the hints appear on screen
     // before moving the remaining hints.
     await wait0();
+    if (generation !== this.renderGeneration) {
+      return;
+    }
     const moved = this.moveInsideViewport(restElements, viewport);
 
     // Only measure the next paint if we actually moved any hints inside the
@@ -535,6 +560,10 @@ export default class RendererProgram {
     }
 
     const lastPaintTimestamp = Date.now();
+
+    if (generation !== this.renderGeneration) {
+      return;
+    }
 
     this.sendMessage({
       type: "Rendered",
@@ -708,6 +737,7 @@ export default class RendererProgram {
   }
 
   unrender(): void {
+    this.renderGeneration += 1;
     this.hints = [];
     this.rects.clear();
 
@@ -719,12 +749,16 @@ export default class RendererProgram {
     this.container.shadowRoot.replaceChildren();
     this.container.resets.reset();
     this.container.intersectionObserver.disconnect();
+  }
 
-    // In theory there can be several left-over elements with `id=CONTAINER_ID`.
-    // `querySelectorAll` finds them all.
-    const containers = document.querySelectorAll(`#${CONTAINER_ID}`);
-    for (const container of containers) {
-      container.remove();
+  // In theory there can be several left-over elements with `id=CONTAINER_ID`
+  // from earlier instances. Only done on start: an old instance stopping after
+  // a reload must not remove the container of the new instance.
+  removeStaleContainers(): void {
+    for (const container of document.querySelectorAll(`#${CONTAINER_ID}`)) {
+      if (container !== this.container.element) {
+        container.remove();
+      }
     }
   }
 

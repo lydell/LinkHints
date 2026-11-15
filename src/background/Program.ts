@@ -15,7 +15,6 @@ import {
   HintsMode,
   KeyboardAction,
   KeyboardMapping,
-  KeyboardModeBackground,
   KeyboardModeWorker,
   NormalizedKeypress,
   PREVENT_OVERTYPING_ALLOWED_KEYBOARD_ACTIONS,
@@ -24,6 +23,7 @@ import {
   addListener,
   CONTAINER_ID,
   decode,
+  deepEqual,
   fireAndForget,
   isMixedCase,
   log,
@@ -46,6 +46,7 @@ import type {
   ToWorker,
 } from "../shared/messages";
 import {
+  DEBUG_PREFIX,
   diffOptions,
   flattenOptions,
   getDefaults,
@@ -55,87 +56,26 @@ import {
   PartialOptions,
   unflattenOptions,
 } from "../shared/options";
-import {
-  MAX_PERF_ENTRIES,
-  Perf,
-  Stats,
-  TabsPerf,
-  TimeTracker,
-} from "../shared/perf";
+import { MAX_PERF_ENTRIES, TabsPerf, TimeTracker } from "../shared/perf";
 import { bool, tweakable, unsignedInt } from "../shared/tweakable";
+import {
+  Highlighted,
+  HighlightedItem,
+  HintsState,
+  PendingElements,
+  TabState,
+} from "./tabState";
+import {
+  removeTabState,
+  restoreAllTabStates,
+  saveTabState,
+} from "./tabStateStorage";
 
 type MessageInfo = {
   tabId: number;
   frameId: number;
   url: string | undefined;
 };
-
-type TabState = {
-  hintsState: HintsState;
-  keyboardMode: KeyboardModeBackground;
-  perf: Perf;
-  isOptionsPage: boolean;
-  isPinned: boolean;
-  isIncognito: boolean;
-};
-
-type HintsState =
-  | {
-      type: "Collecting";
-      mode: HintsMode;
-      pendingElements: PendingElements;
-      startTime: number;
-      time: TimeTracker;
-      stats: Array<Stats>;
-      refreshing: boolean;
-      highlighted: Highlighted;
-    }
-  | {
-      type: "Hinting";
-      mode: HintsMode;
-      startTime: number;
-      time: TimeTracker;
-      stats: Array<Stats>;
-      enteredChars: string;
-      enteredText: string;
-      elementsWithHints: Array<ElementWithHint>;
-      highlighted: Highlighted;
-      updateState: UpdateState;
-      peeking: boolean;
-    }
-  | {
-      type: "Idle";
-      highlighted: Highlighted;
-    };
-
-// All HintsState types store the highlighted hints (highlighted due to being
-// matched, not due to filtering by text), so that they can stay highlighted for
-// `t.MATCH_HIGHLIGHT_DURATION` ms.
-type Highlighted = Array<HighlightedItem>;
-
-type HighlightedItem = {
-  sinceTimestamp: number;
-  element: ElementWithHint;
-};
-
-type PendingElements = {
-  pendingFrames: {
-    answering: number;
-    collecting: number;
-    lastStartWaitTimestamp: number;
-  };
-  elements: Array<ExtendedElementReport>;
-};
-
-type UpdateState =
-  | {
-      type: "WaitingForResponse";
-      lastUpdateStartTimestamp: number;
-    }
-  | {
-      type: "WaitingForTimeout";
-      lastUpdateStartTimestamp: number;
-    };
 
 type HintInput =
   | {
@@ -187,11 +127,36 @@ export default class BackgroundProgram {
 
   tabState = new Map<number, TabState>();
 
+  collectingFrames = new WeakMap<PendingElements, Map<number, boolean>>();
+
+  framePorts = new Map<string, browser.runtime.Port>();
+
+  optionsQueue: Promise<void> = Promise.resolve();
+
   restoredTabsPerf: TabsPerf = {};
 
-  oneTimeWindowMessageToken: string = makeRandomToken();
+  frameTokens = new WeakMap<TabState, string>();
 
   resets = new Resets();
+
+  ready = false;
+
+  pendingEvents: Array<() => void> = [];
+
+  whenReady(event: () => void): void {
+    if (this.ready) {
+      event();
+    } else {
+      this.pendingEvents.push(event);
+    }
+  }
+
+  checkpoint(tabId: number): void {
+    const state = this.tabState.get(tabId);
+    if (state !== undefined) {
+      saveTabState(tabId, state);
+    }
+  }
 
   constructor() {
     const mac = false;
@@ -203,6 +168,103 @@ export default class BackgroundProgram {
       errors: [],
       mac,
     };
+  }
+
+  /**
+   * Register minimal, critical listeners synchronously so messages sent
+   * immediately on worker restart are not lost.
+   */
+  addEarlyListeners(): void {
+    this.resets.add(
+      addListener(
+        browser.runtime.onMessage,
+        (message: ToBackground, sender) => {
+          this.whenReady(() => {
+            this.onMessage(message, sender);
+          });
+        },
+        "BackgroundProgram#onMessage"
+      ),
+      addListener(
+        browser.storage.onChanged,
+        (changes, area) => {
+          if (
+            area === "sync" &&
+            Object.keys(changes).some((key) => !key.startsWith(DEBUG_PREFIX))
+          ) {
+            this.whenReady(() => {
+              fireAndForget(
+                this.queueOptions(async () => {
+                  if (!deepEqual(await getRawOptions(), this.options.raw)) {
+                    await this.updateOptions();
+                    this.updateTabsAfterOptionsChange();
+                  }
+                }),
+                "BackgroundProgram#onStorageChanged"
+              );
+            });
+          }
+        },
+        "BackgroundProgram#onStorageChanged"
+      ),
+      addListener(
+        browser.runtime.onConnect,
+        this.onConnect.bind(this),
+        "BackgroundProgram#onConnect"
+      ),
+      addListener(
+        browser.runtime.onInstalled,
+        () => {
+          if (BROWSER === "chrome") {
+            this.whenReady(() => {
+              fireAndForget(
+                browser.tabs.query({}).then(runContentScriptsInExistingTabs),
+                "BackgroundProgram#onInstalled->runContentScriptsInExistingTabs"
+              );
+            });
+          }
+        },
+        "BackgroundProgram#onInstalled"
+      ),
+      addListener(
+        browser.tabs.onActivated,
+        () => {
+          this.whenReady(() => {
+            this.onTabActivated();
+          });
+        },
+        "BackgroundProgram#onTabActivated"
+      ),
+      addListener(
+        browser.tabs.onCreated,
+        (tab) => {
+          this.whenReady(() => {
+            this.onTabCreated(tab);
+          });
+        },
+        "BackgroundProgram#onTabCreated"
+      ),
+      addListener(
+        browser.tabs.onUpdated,
+        (tabId, changeInfo) => {
+          this.whenReady(() => {
+            this.onTabUpdated(tabId, changeInfo);
+            this.checkpoint(tabId);
+          });
+        },
+        "BackgroundProgram#onTabUpdated",
+        BROWSER === "firefox" ? { properties: ["status", "pinned"] } : undefined
+      ),
+      addListener(
+        browser.tabs.onRemoved,
+        (tabId) => {
+          this.whenReady(() => {
+            this.onTabRemoved(tabId);
+          });
+        },
+        "BackgroundProgram#onTabRemoved"
+      )
+    );
   }
 
   async start(): Promise<void> {
@@ -221,40 +283,80 @@ export default class BackgroundProgram {
 
     const tabs = await browser.tabs.query({});
 
-    this.resets.add(
-      addListener(
-        browser.runtime.onMessage,
-        this.onMessage.bind(this),
-        "BackgroundProgram#onMessage"
-      ),
-      addListener(
-        browser.runtime.onConnect,
-        this.onConnect.bind(this),
-        "BackgroundProgram#onConnect"
-      ),
-      addListener(
-        browser.tabs.onActivated,
-        this.onTabActivated.bind(this),
-        "BackgroundProgram#onTabActivated"
-      ),
-      addListener(
-        browser.tabs.onCreated,
-        this.onTabCreated.bind(this),
-        "BackgroundProgram#onTabCreated"
-      ),
-      addListener(
-        browser.tabs.onUpdated,
-        this.onTabUpdated.bind(this),
-        "BackgroundProgram#onTabUpdated",
-        // Chrome doesn’t support filters.
-        BROWSER === "firefox" ? { properties: ["status", "pinned"] } : undefined
-      ),
-      addListener(
-        browser.tabs.onRemoved,
-        this.onTabRemoved.bind(this),
-        "BackgroundProgram#onTabRemoved"
-      )
-    );
+    // Restore stored tab states for currently open tabs.
+    try {
+      const saved = await restoreAllTabStates();
+      const openTabIds = new Set<number>(tabs.map((tab) => tab.id as number));
+      for (const [tabIdStr, serial] of Object.entries(saved)) {
+        const tabIdNum = Number(tabIdStr);
+        if (openTabIds.has(tabIdNum)) {
+          let tabState: TabState;
+          try {
+            tabState = decode(TabState, serial);
+          } catch {
+            removeTabState(tabIdNum);
+            this.tabState.set(tabIdNum, makeEmptyTabState(tabIdNum));
+            this.sendRendererMessage({ type: "Unrender" }, { tabId: tabIdNum });
+            continue;
+          }
+          tabState.isPinned =
+            tabs.find((tab) => tab.id === tabIdNum)?.pinned ?? false;
+          tabState.isIncognito =
+            tabs.find((tab) => tab.id === tabIdNum)?.incognito ?? false;
+          this.tabState.set(tabIdNum, tabState);
+        } else {
+          // Clean up stale entry from storage
+          removeTabState(tabIdNum);
+        }
+      }
+    } catch (error) {
+      log("error", "BackgroundProgram#start->restoreAllTabStates", error);
+    }
+
+    for (const [tabId, state] of this.tabState) {
+      this.sendWorkerMessage(
+        this.makeWorkerState(state, { refreshToken: false }),
+        { tabId, frameId: "all_frames" }
+      );
+      if (state.hintsState.type === "Collecting") {
+        this.enterHintsMode({
+          tabId,
+          timestamp: Date.now(),
+          mode: state.hintsState.mode,
+        });
+      } else if (state.hintsState.type === "Hinting") {
+        state.hintsState.updateState = {
+          type: "WaitingForTimeout",
+          lastUpdateStartTimestamp: 0,
+        };
+      }
+      this.setTimeout(tabId, 0);
+      if (state.keyboardMode.type === "PreventOverTyping") {
+        this.setTimeout(
+          tabId,
+          Math.max(
+            0,
+            state.keyboardMode.sinceTimestamp +
+              this.options.values.overTypingDuration -
+              Date.now()
+          )
+        );
+      }
+      for (const { sinceTimestamp } of state.hintsState.highlighted) {
+        this.setTimeout(
+          tabId,
+          Math.max(
+            0,
+            sinceTimestamp + t.MATCH_HIGHLIGHT_DURATION.value - Date.now()
+          )
+        );
+      }
+      this.checkpoint(tabId);
+    }
+    this.ready = true;
+    for (const event of this.pendingEvents.splice(0)) {
+      event();
+    }
 
     for (const tab of tabs) {
       if (tab.id !== undefined) {
@@ -267,7 +369,7 @@ export default class BackgroundProgram {
     }
 
     fireAndForget(
-      browser.browserAction.setBadgeBackgroundColor({ color: COLOR_BADGE }),
+      browser.action.setBadgeBackgroundColor({ color: COLOR_BADGE }),
       "BackgroundProgram#start->setBadgeBackgroundColor"
     );
 
@@ -281,14 +383,9 @@ export default class BackgroundProgram {
       "BackgroundProgram#start->maybeReopenOptions"
     );
 
-    // Firefox automatically loads content scripts into existing tabs, while
-    // Chrome only automatically loads content scripts into _new_ tabs.
-    // Firefox requires a workaround (see renderer/Program.ts), while we
-    // manually load the content scripts into existing tabs in Chrome.
+    // Firefox content scripts can start before the background page is ready.
     if (BROWSER === "firefox") {
       firefoxWorkaround(tabs);
-    } else {
-      await runContentScripts(tabs);
     }
   }
 
@@ -311,7 +408,9 @@ export default class BackgroundProgram {
   }
 
   sendRendererMessage(message: ToRenderer, { tabId }: { tabId: number }): void {
-    const recipient = { tabId, frameId: TOP_FRAME_ID };
+    const tabState = this.tabState.get(tabId);
+    const frameId = tabState?.rendererFrameId ?? TOP_FRAME_ID;
+    const recipient = { tabId, frameId };
     log("log", "BackgroundProgram#sendRendererMessage", message, recipient);
     fireAndForget(
       this.sendContentMessage({ type: "ToRenderer", message }, recipient),
@@ -396,8 +495,7 @@ export default class BackgroundProgram {
 
     const tabStateRaw =
       info === undefined ? undefined : this.tabState.get(info.tabId);
-    const tabState =
-      tabStateRaw === undefined ? makeEmptyTabState(info?.tabId) : tabStateRaw;
+    const tabState = tabStateRaw ?? makeEmptyTabState(info?.tabId);
 
     if (info !== undefined && tabStateRaw === undefined) {
       const { [info.tabId.toString()]: perf = [] } = this.restoredTabsPerf;
@@ -450,7 +548,11 @@ export default class BackgroundProgram {
       case "FromOptions":
         if (info !== undefined) {
           fireAndForget(
-            this.onOptionsMessage(message.message, info, tabState),
+            this.onOptionsMessage(message.message, info, tabState).then(() => {
+              for (const tabId of this.tabState.keys()) {
+                this.checkpoint(tabId);
+              }
+            }),
             "BackgroundProgram#onOptionsMessage",
             message.message,
             info
@@ -458,16 +560,48 @@ export default class BackgroundProgram {
         }
         break;
     }
+
+    // Persist the tab state after handling the message. Keep this synchronous
+    // from the caller's perspective by not awaiting the promise.
+    if (info !== undefined) {
+      const { tabId } = info;
+      const ts = this.tabState.get(tabId);
+      if (ts !== undefined) {
+        this.checkpoint(tabId);
+      }
+    }
   }
 
   onConnect(port: browser.runtime.Port): void {
-    port.onDisconnect.addListener(({ sender }) => {
-      const info = sender === undefined ? undefined : makeMessageInfo(sender);
-      if (info !== undefined) {
-        // A frame was removed. If in hints mode, hide all hints for elements in
-        // that frame.
+    const info =
+      port.sender === undefined ? undefined : makeMessageInfo(port.sender);
+    if (info === undefined || port.name !== "worker") {
+      return;
+    }
+    const key = `${info.tabId}:${info.frameId}`;
+    this.framePorts.set(key, port);
+    port.onDisconnect.addListener(() => {
+      this.whenReady(() => {
+        if (this.framePorts.get(key) !== port) {
+          return;
+        }
+        this.framePorts.delete(key);
+        const hintsState = this.tabState.get(info.tabId)?.hintsState;
+        if (hintsState?.type === "Collecting") {
+          const pending = hintsState.pendingElements;
+          const frames = this.collectingFrames.get(pending);
+          if (frames?.get(info.frameId) === true) {
+            pending.pendingFrames.collecting -= 1;
+          }
+          frames?.set(info.frameId, false);
+          pending.elements = pending.elements.filter(
+            (element) => element.frame.id !== info.frameId
+          );
+          this.maybeStartHinting(info.tabId);
+        }
         this.hideElements(info);
-      }
+        this.checkpoint(info.tabId);
+      });
     });
   }
 
@@ -480,6 +614,12 @@ export default class BackgroundProgram {
 
     switch (message.type) {
       case "WorkerScriptAdded":
+        if (
+          info.frameId === TOP_FRAME_ID &&
+          tabState.hintsState.type !== "Idle"
+        ) {
+          this.exitHintsMode({ tabId: info.tabId, sendMessages: false });
+        }
         this.sendWorkerMessage(
           // Make sure that the added worker script gets the same token as all
           // other frames in the page. Otherwise the first hints mode won't
@@ -516,6 +656,11 @@ export default class BackgroundProgram {
           return;
         }
 
+        const frames = this.collectingFrames.get(hintsState.pendingElements);
+        if (frames === undefined || frames.has(info.frameId)) {
+          return;
+        }
+        frames.set(info.frameId, true);
         const { pendingFrames } = hintsState.pendingElements;
         pendingFrames.answering = Math.max(0, pendingFrames.answering - 1);
         pendingFrames.collecting += 1;
@@ -527,6 +672,13 @@ export default class BackgroundProgram {
         if (hintsState.type !== "Collecting") {
           return;
         }
+
+        const frames = this.collectingFrames.get(hintsState.pendingElements);
+        if (frames?.get(info.frameId) !== true) {
+          return;
+        }
+
+        frames.set(info.frameId, false);
 
         const elements: Array<ExtendedElementReport> = message.elements.map(
           (element) => ({
@@ -718,6 +870,7 @@ export default class BackgroundProgram {
     setTimeout(() => {
       try {
         this.onTimeout(tabId);
+        this.checkpoint(tabId);
       } catch (error) {
         log("error", "BackgroundProgram#onTimeout", error, tabId);
       }
@@ -961,6 +1114,7 @@ export default class BackgroundProgram {
 
     switch (mode) {
       case "Click":
+      case "ManyClick": {
         this.sendWorkerMessage(
           {
             type: "ClickElement",
@@ -971,33 +1125,10 @@ export default class BackgroundProgram {
             frameId: match.frame.id,
           }
         );
-        return true;
 
-      case "ManyClick": {
-        if (match.isTextInput) {
-          this.sendWorkerMessage(
-            {
-              type: "ClickElement",
-              index: match.frame.index,
-            },
-            {
-              tabId,
-              frameId: match.frame.id,
-            }
-          );
+        if (mode === "Click" || match.isTextInput) {
           return true;
         }
-
-        this.sendWorkerMessage(
-          {
-            type: "ClickElement",
-            index: match.frame.index,
-          },
-          {
-            tabId,
-            frameId: match.frame.id,
-          }
-        );
 
         // Highlight the matched hints immediately, but hide others when the
         // highlight duration is over. Likely, the same hints will appear again
@@ -1099,22 +1230,15 @@ export default class BackgroundProgram {
       }
 
       case "BackgroundTab":
-        if (url === undefined) {
-          log("error", "Cannot open background tab due to missing URL", match);
-          return true;
-        }
-        this.openNewTab({
-          url,
-          elementIndex: match.frame.index,
-          tabId,
-          frameId: match.frame.id,
-          foreground: false,
-        });
-        return true;
-
       case "ForegroundTab":
         if (url === undefined) {
-          log("error", "Cannot open foreground tab due to missing URL", match);
+          log(
+            "error",
+            `Cannot open ${
+              mode === "ForegroundTab" ? "foreground" : "background"
+            } tab due to missing URL`,
+            match
+          );
           return true;
         }
         this.openNewTab({
@@ -1122,7 +1246,7 @@ export default class BackgroundProgram {
           elementIndex: match.frame.index,
           tabId,
           frameId: match.frame.id,
-          foreground: true,
+          foreground: mode === "ForegroundTab",
         });
         return true;
 
@@ -1223,7 +1347,7 @@ export default class BackgroundProgram {
         browser.windows
           .create({
             focused: foreground,
-            incognito: tabState === undefined ? false : tabState.isIncognito,
+            incognito: tabState?.isIncognito ?? false,
             url,
           })
           .then(() => undefined),
@@ -1514,6 +1638,10 @@ export default class BackgroundProgram {
 
     switch (message.type) {
       case "RendererScriptAdded":
+        // Remember which frame is hosting the renderer so that we can
+        // target it directly in the future (including inserting CSS into it).
+        tabState.rendererFrameId = info.frameId;
+
         this.sendRendererMessage(
           {
             type: "StateSync",
@@ -1522,7 +1650,8 @@ export default class BackgroundProgram {
           },
           { tabId: info.tabId }
         );
-        // Both uBlock Origin and Adblock Plus use `browser.tabs.insertCSS` with
+
+        // Both uBlock Origin and Adblock Plus use `browser.scripting.insertCSS` with
         // `{ display: none !important; }` and `cssOrigin: "user"` to hide
         // elements. I’ve seen Link Hints’ container to be hidden by a
         // `[style*="animation:"]` filter. This makes sure that the container
@@ -1533,13 +1662,15 @@ export default class BackgroundProgram {
         // Also, hide the backdrop of Link Hints’ container (it is a popover),
         // for sites with styles like `::backdrop { background-color: rgba(0, 0, 0, 0.2) }`
         fireAndForget(
-          browser.tabs.insertCSS(info.tabId, {
-            code: `${`#${CONTAINER_ID}`.repeat(
-              255
-            )} { display: block !important; &::backdrop { display: none !important; } }`,
-            cssOrigin: "user",
-            runAt: "document_start",
-          }),
+          browser.scripting
+            .insertCSS({
+              target: { tabId: info.tabId, frameIds: [TOP_FRAME_ID] },
+              css: `${`#${CONTAINER_ID}`.repeat(
+                255
+              )} { display: block !important; &::backdrop { display: none !important; } }`,
+              origin: "USER",
+            })
+            .catch(ignoreGoneTab),
           "BackgroundProgram#onRendererMessage",
           "Failed to insert adblock workaround CSS",
           message,
@@ -1694,20 +1825,11 @@ export default class BackgroundProgram {
         break;
 
       case "RotateHintsForward":
-        this.sendRendererMessage(
-          {
-            type: "RotateHints",
-            forward: true,
-          },
-          { tabId: info.tabId }
-        );
-        break;
-
       case "RotateHintsBackward":
         this.sendRendererMessage(
           {
             type: "RotateHints",
-            forward: false,
+            forward: action === "RotateHintsForward",
           },
           { tabId: info.tabId }
         );
@@ -1763,16 +1885,10 @@ export default class BackgroundProgram {
         break;
 
       case "ActivateHint":
-        this.handleHintInput(info.tabId, timestamp, {
-          type: "ActivateHint",
-          alt: false,
-        });
-        break;
-
       case "ActivateHintAlt":
         this.handleHintInput(info.tabId, timestamp, {
           type: "ActivateHint",
-          alt: true,
+          alt: action === "ActivateHintAlt",
         });
         break;
 
@@ -1837,6 +1953,10 @@ export default class BackgroundProgram {
       highlighted: tabState.hintsState.highlighted,
     };
 
+    this.collectingFrames.set(
+      tabState.hintsState.pendingElements,
+      new Map([[TOP_FRAME_ID, true]])
+    );
     this.updateBadge(tabId);
     this.setTimeout(tabId, t.BADGE_COLLECTING_DELAY.value);
   }
@@ -2012,10 +2132,16 @@ export default class BackgroundProgram {
   deleteTabState(tabId: number): void {
     const tabState = this.tabState.get(tabId);
     if (tabState === undefined) {
+      removeTabState(tabId);
       return;
     }
 
     this.tabState.delete(tabId);
+    for (const [key, port] of this.framePorts) {
+      if (port.sender?.tab?.id === tabId) {
+        this.framePorts.delete(key);
+      }
+    }
 
     if (!tabState.isOptionsPage) {
       this.sendOptionsMessage({
@@ -2025,6 +2151,9 @@ export default class BackgroundProgram {
     }
 
     this.updateOptionsPageData();
+
+    // Remove stored representation for this tab
+    removeTabState(tabId);
   }
 
   async updateIcon(tabId: number): Promise<void> {
@@ -2036,9 +2165,10 @@ export default class BackgroundProgram {
     // Check if we’re allowed to execute content scripts on this page.
     if (!enabled) {
       try {
-        await browser.tabs.executeScript(tabId, {
-          code: "",
-          runAt: "document_start",
+        await browser.scripting.executeScript({
+          target: { tabId },
+          func: () => undefined,
+          injectImmediately: true,
         });
         enabled = true;
       } catch {
@@ -2049,7 +2179,7 @@ export default class BackgroundProgram {
     const type: IconType = enabled ? "normal" : "disabled";
     const icons = getIcons(type);
     log("log", "BackgroundProgram#updateIcon", tabId, type);
-    await browser.browserAction.setIcon({ path: icons, tabId });
+    await browser.action.setIcon({ path: icons, tabId });
   }
 
   updateBadge(tabId: number): void {
@@ -2061,10 +2191,12 @@ export default class BackgroundProgram {
     const { hintsState } = tabState;
 
     fireAndForget(
-      browser.browserAction.setBadgeText({
-        text: getBadgeText(hintsState),
-        tabId,
-      }),
+      browser.action
+        .setBadgeText({
+          text: getBadgeText(hintsState),
+          tabId,
+        })
+        .catch(ignoreGoneTab),
       "BackgroundProgram#updateBadge->setBadgeText"
     );
   }
@@ -2089,15 +2221,11 @@ export default class BackgroundProgram {
     const mac = info.os === "mac";
     const defaults = getDefaults({ mac });
     const rawOptions = await getRawOptions();
-    const defaulted = { ...flattenOptions(defaults), ...rawOptions };
-    const [unflattened, map] = unflattenOptions(defaulted);
-    const options = decode(Options, unflattened, map);
+    const options = decodeOptions(defaults, rawOptions);
 
     log("log", "BackgroundProgram#updateOptions", {
       defaults,
       rawOptions,
-      defaulted,
-      unflattened,
       options,
       decodeErrors: [],
     });
@@ -2113,18 +2241,29 @@ export default class BackgroundProgram {
     log.level = options.logLevel;
   }
 
+  async queueOptions(operation: () => Promise<void>): Promise<void> {
+    this.optionsQueue = this.optionsQueue
+      .then(operation)
+      .catch((error: Error) => {
+        this.options.errors = [error.message];
+      });
+    return this.optionsQueue;
+  }
+
+  async writeOptions(operation: () => Promise<void>): Promise<void> {
+    return this.queueOptions(() =>
+      operation().finally(() => this.updateOptions())
+    );
+  }
+
   async saveOptions(partialOptions: PartialOptions): Promise<void> {
-    // The options are stored flattened to increase the chance of the browser
-    // sync not overwriting things when options has changed from multiple
-    // places. This means we have to retrieve the whole storage, unflatten it,
-    // merge in the `partialOptions`, flatten that and finally store it. Just
-    // flattening `partialOptions` and storing that would mean that you couldn't
-    // remove any `options.keys`, for example.
-    try {
+    return this.writeOptions(async () => {
       const rawOptions = await getRawOptions();
       const { keysToRemove, optionsToSet } = diffOptions(
         flattenOptions(this.options.defaults),
-        flattenOptions({ ...this.options.values, ...partialOptions }),
+        flattenOptions(
+          decodeOptions(this.options.defaults, rawOptions, partialOptions)
+        ),
         rawOptions
       );
       log("log", "BackgroundProgram#saveOptions", {
@@ -2134,21 +2273,11 @@ export default class BackgroundProgram {
       });
       await browser.storage.sync.remove(keysToRemove);
       await browser.storage.sync.set(optionsToSet);
-      await this.updateOptions();
-    } catch (errorAny) {
-      const error = errorAny as Error;
-      this.options.errors = [error.message];
-    }
+    });
   }
 
   async resetOptions(): Promise<void> {
-    try {
-      await browser.storage.sync.clear();
-      await this.updateOptions();
-    } catch (errorAny) {
-      const error = errorAny as Error;
-      this.options.errors = [error.message];
-    }
+    return this.writeOptions(() => browser.storage.sync.clear());
   }
 
   updateTabsAfterOptionsChange(): void {
@@ -2177,16 +2306,17 @@ export default class BackgroundProgram {
   ): ToWorker {
     const { hintsState } = tabState;
 
-    if (refreshToken) {
-      this.oneTimeWindowMessageToken = makeRandomToken();
-    }
+    const token =
+      (refreshToken ? undefined : this.frameTokens.get(tabState)) ??
+      makeRandomToken();
+    this.frameTokens.set(tabState, token);
 
     const common = {
       logLevel: log.level,
       keyTranslations: this.options.values.useKeyTranslations
         ? this.options.values.keyTranslations
         : {},
-      oneTimeWindowMessageToken: this.oneTimeWindowMessageToken,
+      oneTimeWindowMessageToken: token,
       mac: this.options.mac,
       isPinned: tabState.isPinned,
     };
@@ -2340,13 +2470,31 @@ export default class BackgroundProgram {
   }
 }
 
-// Copied from: https://stackoverflow.com/a/77047611
-async function getChromiumVariant(): Promise<ChromiumVariant> {
-  const tabs = await browser.tabs.query({
-    active: true,
-    currentWindow: true,
+function decodeOptions(
+  defaults: Options,
+  raw: OptionsData["raw"],
+  partial: PartialOptions = {}
+): Options {
+  const [unflattened, map] = unflattenOptions({
+    ...flattenOptions(defaults),
+    ...raw,
   });
-  return tabs[0]?.vivExtData !== undefined ? "vivaldi" : "chrome";
+  return decode(Options, { ...unflattened, ...partial }, map);
+}
+
+// Per-tab calls are asynchronous, so the tab can be gone by the time they run:
+// a closing tab rejects them a few milliseconds before `tabs.onRemoved` is
+// delivered, and a tab that navigated to a `chrome://` page can no longer be
+// scripted. There is no way to know beforehand.
+function ignoreGoneTab(error: unknown): void {
+  if (
+    !(error instanceof Error) ||
+    !/No tab with id|Invalid tab ID|Cannot access a chrome:\/\/ URL/.test(
+      error.message
+    )
+  ) {
+    throw error;
+  }
 }
 
 function makeEmptyTabState(tabId: number | undefined): TabState {
@@ -2376,6 +2524,7 @@ function makeEmptyTabState(tabId: number | undefined): TabState {
         tabState.isPinned = tab.pinned;
         tabState.isIncognito = tab.incognito;
       })
+      .catch(ignoreGoneTab)
       .catch((error) => {
         log("error", "makeEmptyTabState", `Failed to get tab ${tabId}.`, error);
       });
@@ -2397,17 +2546,11 @@ const TAB_TYPES: ElementTypes = ["link"];
 function getElementTypes(mode: HintsMode): ElementTypes {
   switch (mode) {
     case "Click":
-      return CLICK_TYPES;
-
-    case "BackgroundTab":
-      return TAB_TYPES;
-
-    case "ForegroundTab":
-      return TAB_TYPES;
-
     case "ManyClick":
       return CLICK_TYPES;
 
+    case "BackgroundTab":
+    case "ForegroundTab":
     case "ManyTab":
       return TAB_TYPES;
 
@@ -2422,21 +2565,13 @@ function getCombiningUrl(
 ): string | undefined {
   switch (mode) {
     case "Click":
-      return shouldCombineHintsForClick(element)
-        ? element.urlWithTarget
-        : undefined;
-
-    case "BackgroundTab":
-      return element.url;
-
-    case "ForegroundTab":
-      return element.url;
-
     case "ManyClick":
       return shouldCombineHintsForClick(element)
         ? element.urlWithTarget
         : undefined;
 
+    case "BackgroundTab":
+    case "ForegroundTab":
     case "ManyTab":
       return element.url;
 
@@ -2457,46 +2592,47 @@ function shouldCombineHintsForClick(element: ElementWithHint): boolean {
   return url !== undefined && !url.includes("#") && !hasClickListener;
 }
 
-async function runContentScripts(
+async function runContentScriptsInExistingTabs(
   tabs: Array<browser.tabs.Tab>
-): Promise<Array<Array<unknown>>> {
+): Promise<void> {
   const manifest = browser.runtime.getManifest();
+  const { scripting } = (
+    globalThis as unknown as {
+      chrome: {
+        scripting: {
+          executeScript: (details: {
+            target: { tabId: number; allFrames?: boolean };
+            files: Array<string>;
+            world: "ISOLATED" | "MAIN";
+            injectImmediately: boolean;
+          }) => Promise<unknown>;
+        };
+      };
+    }
+  ).chrome;
 
-  const detailsList =
-    manifest.content_scripts === undefined
-      ? []
-      : manifest.content_scripts
-          .filter((script) => script.matches.includes("<all_urls>"))
-          .flatMap((script) =>
-            script.js === undefined
-              ? []
-              : script.js.map((file) => ({
-                  file,
-                  allFrames: script.all_frames,
-                  matchAboutBlank: script.match_about_blank,
-                  runAt: script.run_at,
-                }))
-          );
-
-  return Promise.all(
-    tabs.flatMap((tab) =>
-      detailsList.map(async (details) => {
-        if (tab.id === undefined) {
-          return [];
+  await Promise.all(
+    tabs.map(async (tab) => {
+      if (tab.id === undefined) {
+        return;
+      }
+      for (const script of manifest.content_scripts ?? []) {
+        if (!script.matches.includes("<all_urls>") || script.js === undefined) {
+          continue;
         }
         try {
-          return (await browser.tabs.executeScript(
-            tab.id,
-            details
-          )) as Array<unknown>;
+          await scripting.executeScript({
+            target: { tabId: tab.id, allFrames: script.all_frames },
+            files: script.js,
+            world:
+              (script as { world?: "ISOLATED" | "MAIN" }).world ?? "ISOLATED",
+            injectImmediately: true,
+          });
         } catch {
-          // If `executeScript` fails it means that the extension is not
-          // allowed to run content scripts in the tab. Example: most
-          // `chrome://*` pages. We don’t need to do anything in that case.
-          return [];
+          // Restricted pages and frames cannot be injected.
         }
-      })
-    )
+      }
+    })
   );
 }
 
@@ -2558,28 +2694,35 @@ async function openNewWindows(urls: Array<string>): Promise<void> {
   }
 }
 
+async function getChromiumVariant(): Promise<ChromiumVariant> {
+  const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+  return tabs[0]?.vivExtData !== undefined ? "vivaldi" : "chrome";
+}
+
 type IconType = "disabled" | "normal";
 
 function getIcons(type: IconType): Record<string, string> {
   const manifest = browser.runtime.getManifest();
+  const iconEntries = manifest.action?.default_icon;
+  if (iconEntries === undefined) {
+    throw new Error("Missing default_icon for extension action");
+  }
   return Object.fromEntries(
-    Object.entries(manifest.browser_action?.default_icon ?? {}).flatMap(
-      ([key, value]) => {
-        if (typeof value === "string") {
-          const newValue = value.replace(/(\$)\w+/, `$1${type}`);
-          // Default icons are always PNG in development to support Chrome. Switch
-          // to SVG in Firefox during development to make it easier to work on the
-          // SVG icon source (automatic reloading). This also requires a
-          // cache-bust.
-          const finalValue =
-            !PROD && BROWSER === "firefox"
-              ? `${newValue.replace(/png/g, "svg")}?${iconsChecksum}`
-              : newValue;
-          return [[key, finalValue]];
-        }
-        return [];
+    Object.entries(iconEntries).flatMap(([key, value]) => {
+      if (typeof value === "string") {
+        const newValue = value.replace(/(\$)\w+/, `$1${type}`);
+        // Default icons are always PNG in development to support Chrome. Switch
+        // to SVG in Firefox during development to make it easier to work on the
+        // SVG icon source (automatic reloading). This also requires a
+        // cache-bust.
+        const finalValue =
+          !PROD && BROWSER === "firefox"
+            ? `${newValue.replace(/png/g, "svg")}?${iconsChecksum}`
+            : newValue;
+        return [[key, finalValue]];
       }
-    )
+      return [];
+    })
   );
 }
 
@@ -2820,7 +2963,7 @@ function updateHints({
     .map((element, index): HintUpdate => {
       const matches = element.hint.startsWith(enteredChars);
       const isHighlighted =
-        (match !== undefined && element.hint === match.hint) ||
+        element.hint === match?.hint ||
         element.hint === highlightedHint ||
         highlightedKeys.has(elementKey(element));
 
@@ -2903,25 +3046,17 @@ function mergeElements(
     }
 
     return {
-      type: update.type,
+      ...element,
+      ...update,
       index: element.index,
       hintMeasurements: {
         ...update.hintMeasurements,
         // Keep the original weight so that hints don't change.
         weight: element.hintMeasurements.weight,
       },
-      url: update.url,
-      urlWithTarget: update.urlWithTarget,
-      text: update.text,
-      textContent: update.textContent,
       // Keep the original text weight so that hints don't change.
       textWeight: element.textWeight,
-      isTextInput: update.isTextInput,
-      hasClickListener: update.hasClickListener,
-      frame: element.frame,
       hidden: false,
-      weight: element.weight,
-      hint: element.hint,
     };
   });
 }

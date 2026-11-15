@@ -8,11 +8,13 @@ import type {
 import {
   addEventListener,
   Box,
+  CONTAINER_ID,
   fireAndForget,
   getElementFromPoint,
   getElementsFromPoint,
   getLabels,
   getVisibleBox,
+  isExtensionContextValid,
   LAST_NON_WHITESPACE,
   log,
   NON_WHITESPACE,
@@ -31,41 +33,22 @@ import {
   unsignedFloat,
   unsignedInt,
 } from "../shared/tweakable";
-import injected, {
+import {
   CLICKABLE_CHANGED_EVENT,
-  CLICKABLE_EVENT_NAMES,
   CLICKABLE_EVENT_PROPS,
   CLOSED_SHADOW_ROOT_CREATED_1_EVENT,
   CLOSED_SHADOW_ROOT_CREATED_2_EVENT,
+  CONFIGURE_INJECTED_EVENT,
   DOCUMENT_WRITE_EVENT,
   FLUSH_EVENT,
   FromInjected,
+  INJECTED_READY_EVENT,
   OPEN_SHADOW_ROOT_CREATED_EVENT,
   QUEUE_EVENT,
   REGISTER_SECRET_ELEMENT_EVENT,
   RESET_EVENT,
+  secretPrefix,
 } from "./injected";
-
-// Keep the above imports and this object in sync. See injected.ts.
-const constants = {
-  CLICKABLE_CHANGED_EVENT: JSON.stringify(CLICKABLE_CHANGED_EVENT),
-  CLICKABLE_EVENT_NAMES: JSON.stringify(CLICKABLE_EVENT_NAMES),
-  CLICKABLE_EVENT_PROPS: JSON.stringify(CLICKABLE_EVENT_PROPS),
-  CLOSED_SHADOW_ROOT_CREATED_1_EVENT: JSON.stringify(
-    CLOSED_SHADOW_ROOT_CREATED_1_EVENT
-  ),
-  CLOSED_SHADOW_ROOT_CREATED_2_EVENT: JSON.stringify(
-    CLOSED_SHADOW_ROOT_CREATED_2_EVENT
-  ),
-  FLUSH_EVENT: JSON.stringify(FLUSH_EVENT),
-  OPEN_SHADOW_ROOT_CREATED_EVENT: JSON.stringify(
-    OPEN_SHADOW_ROOT_CREATED_EVENT
-  ),
-  QUEUE_EVENT: JSON.stringify(QUEUE_EVENT),
-  DOCUMENT_WRITE_EVENT: JSON.stringify(DOCUMENT_WRITE_EVENT),
-  REGISTER_SECRET_ELEMENT_EVENT: JSON.stringify(REGISTER_SECRET_ELEMENT_EVENT),
-  RESET_EVENT: JSON.stringify(RESET_EVENT),
-};
 
 const ATTRIBUTES_CLICKABLE = new Set<string>([
   // These are supposed to be used with a `role` attribute. In some GitHub
@@ -251,8 +234,8 @@ type MutationType = "added" | "changed" | "removed";
 type ShadowRootData = {
   shadowRoot: ShadowRoot;
   mutationObserver: MutationObserver;
-  resets: Resets;
   active: boolean;
+  reference: WeakRef<ShadowRootData>;
 };
 
 type Deadline = { timeRemaining: () => number };
@@ -280,6 +263,14 @@ export default class ElementManager {
 
   shadowRoots = new WeakMap<Element, ShadowRootData>();
 
+  activeShadowRoots = new Set<WeakRef<ShadowRootData>>();
+
+  shadowRootFinalizer = new FinalizationRegistry<WeakRef<ShadowRootData>>(
+    (reference) => this.activeShadowRoots.delete(reference)
+  );
+
+  lifecycleGeneration = 0;
+
   idleCallbackId: IdleCallbackID | undefined = undefined;
 
   secretElementResets = new Resets();
@@ -306,15 +297,20 @@ export default class ElementManager {
   }
 
   async start(): Promise<void> {
+    const generation = ++this.lifecycleGeneration;
     this.addWindowListeners();
 
     this.injectScript();
+    this.configureInjected();
 
     // Wait for tweakable values to load before starting the MutationObserver,
     // in case the user has changed `ATTRIBUTES_MUTATION`. After the
     // MutationObserver has been started, queue all elements and frames added
     // before the observer was running.
     await tMeta.loaded;
+    if (generation !== this.lifecycleGeneration) {
+      return;
+    }
 
     mutationObserve(this.mutationObserver, document);
 
@@ -339,6 +335,7 @@ export default class ElementManager {
   }
 
   stop(): void {
+    this.lifecycleGeneration += 1;
     if (this.idleCallbackId !== undefined) {
       cancelIdleCallback(this.idleCallbackId);
     }
@@ -346,6 +343,13 @@ export default class ElementManager {
     this.frameIntersectionObserver.disconnect();
     this.mutationObserver.disconnect();
     this.removalObserver.disconnect();
+    for (const reference of this.activeShadowRoots) {
+      const root = reference.deref();
+      if (root !== undefined) {
+        this.deactivateShadowRoot(root);
+      }
+    }
+    this.activeShadowRoots.clear();
     this.queue = makeEmptyQueue();
     this.injectedHasQueue = false;
     this.injectedListeners = new Map<string, Array<() => unknown>>();
@@ -363,7 +367,7 @@ export default class ElementManager {
   addWindowListeners(): void {
     // When adding new event listeners, consider also subscribing in
     // `onRegisterSecretElement` and `setShadowRoot`.
-    if (BROWSER !== "firefox") {
+    {
       this.windowListenerResets.reset();
       this.windowListenerResets.add(
         addEventListener(
@@ -401,6 +405,12 @@ export default class ElementManager {
           REGISTER_SECRET_ELEMENT_EVENT,
           this.onRegisterSecretElement.bind(this),
           "ElementManager#onRegisterSecretElement"
+        ),
+        addEventListener(
+          window,
+          INJECTED_READY_EVENT,
+          this.onInjectedReady.bind(this),
+          "ElementManager#onInjectedReady"
         )
       );
     }
@@ -414,21 +424,12 @@ export default class ElementManager {
     }
 
     if (BROWSER === "firefox") {
-      injected(this);
-      return;
+      (
+        window.wrappedJSObject as Window & {
+          linkHintsExtensionAlive?: () => boolean;
+        }
+      ).linkHintsExtensionAlive = exportFunction(() => true, window);
     }
-
-    const rawCode = replaceConstants(injected.toString());
-    const code = `(${rawCode})()`;
-    const script = document.createElement("script");
-
-    // Chrome nicely allows inline scripts inserted by an extension regardless
-    // of CSP. I look forward to the day Firefox works this way too. See
-    // <bugzil.la/1446231> and <bugzil.la/1267027>.
-    script.textContent = code;
-
-    (document.documentElement ?? document).append(script);
-    script.remove();
   }
 
   makeStats(durations: Durations): Stats {
@@ -497,12 +498,10 @@ export default class ElementManager {
   }
 
   requestIdleCallback(): void {
-    if (this.idleCallbackId === undefined) {
-      this.idleCallbackId = requestIdleCallback((deadline) => {
-        this.idleCallbackId = undefined;
-        this.flushQueue(deadline);
-      });
-    }
+    this.idleCallbackId ??= requestIdleCallback((deadline) => {
+      this.idleCallbackId = undefined;
+      this.flushQueue(deadline);
+    });
   }
 
   onFrameIntersection(entries: Array<IntersectionObserverEntry>): void {
@@ -668,18 +667,23 @@ export default class ElementManager {
         this.injectedHasQueue = message.hasQueue;
         break;
 
-      case "DocumentWrite":
+      case "DocumentWrite": {
+        const generation = this.lifecycleGeneration;
         // This is triggered from a pre-hook; wait for the original method
         // (`document.open()` or `document.write()`) to be called before
         // re-adding listeners (since those methods clear the listeners).
         fireAndForget(
           Promise.resolve().then(() => {
+            if (generation !== this.lifecycleGeneration) {
+              return;
+            }
             this.addWindowListeners();
             this.onDocumentWriteExternal();
           }),
           "ElementManager#onInjectedMessage DocumentWrite"
         );
         break;
+      }
     }
   }
 
@@ -689,48 +693,70 @@ export default class ElementManager {
   }
 
   sendInjectedEvent(eventName: string): void {
-    if (BROWSER === "firefox") {
-      const listeners = this.injectedListeners.get(eventName) ?? [];
-      for (const listener of listeners) {
-        listener();
-      }
-    } else {
-      document.dispatchEvent(new CustomEvent(eventName));
+    document.dispatchEvent(new CustomEvent(eventName));
+  }
+
+  onInjectedReady(): void {
+    // After an extension reload this orphaned instance can outlive the new one.
+    // Answering a newer injected.ts would hand it our secret prefix, which our
+    // late `stop()` then uses to reset it.
+    if (isExtensionContextValid()) {
+      this.configureInjected();
     }
   }
 
+  configureInjected(): void {
+    document.dispatchEvent(
+      new CustomEvent(CONFIGURE_INJECTED_EVENT, { detail: secretPrefix })
+    );
+  }
+
   setShadowRoot(shadowRoot: ShadowRoot): void {
+    // The renderer's open development root would feed its mutations back into rendering.
+    if (shadowRoot.host.id === CONTAINER_ID) {
+      return;
+    }
     // MutationObservers don’t have an `.unobserve` method, so each shadow root
     // has its own MutationObserver, which can be `.disconnect()`:ed when hosts
     // are removed.
     const mutationObserver = new MutationObserver(this.onMutation.bind(this));
-    const resets = new Resets();
 
     mutationObserve(mutationObserver, shadowRoot);
 
-    this.shadowRoots.set(shadowRoot.host, {
+    const root: ShadowRootData = {
       shadowRoot,
       mutationObserver,
-      resets,
       active: true,
-    });
+      get reference() {
+        return reference;
+      },
+    };
+    const reference = new WeakRef(root);
+    this.shadowRoots.set(shadowRoot.host, root);
+    this.activeShadowRoots.add(reference);
+    this.shadowRootFinalizer.register(root, reference, reference);
 
     // Note that when shadow roots are brand new (just created by
     // `.attachShadow`), `childNodes` is always empty since the page hasn’t had
     // time to add any nodes to it yet. But if a shadow dom host element is
     // removed from the page and then re-inserted again then there _are_
     // elements in there that need to be queued.
-    const { childNodes } = shadowRoot;
-    if (childNodes.length > 0) {
-      const records: Array<Record> = [
+    this.queueShadowRoot(shadowRoot, "added");
+  }
+
+  queueShadowRoot(
+    shadowRoot: ShadowRoot,
+    mutationType: "added" | "removed"
+  ): void {
+    if (shadowRoot.childNodes.length > 0) {
+      this.queueRecords([
         {
-          addedNodes: childNodes,
-          removedNodes: [],
+          addedNodes: mutationType === "added" ? shadowRoot.childNodes : [],
+          removedNodes: mutationType === "removed" ? shadowRoot.childNodes : [],
           attributeName: null,
           target: shadowRoot,
         },
-      ];
-      this.queueRecords(records);
+      ]);
     }
   }
 
@@ -740,22 +766,12 @@ export default class ElementManager {
   // `this.shadowRoots` is a `WeakMap`, items should disappear from it
   // automatically as the host elements are garbage collected.
   deactivateShadowRoot(root: ShadowRootData): void {
+    this.activeShadowRoots.delete(root.reference);
+    this.shadowRootFinalizer.unregister(root.reference);
     root.mutationObserver.disconnect();
-    root.resets.reset();
     root.active = false;
 
-    const { childNodes } = root.shadowRoot;
-    if (childNodes.length > 0) {
-      const records: Array<Record> = [
-        {
-          addedNodes: [],
-          removedNodes: childNodes,
-          attributeName: null,
-          target: root.shadowRoot,
-        },
-      ];
-      this.queueRecords(records);
-    }
+    this.queueShadowRoot(root.shadowRoot, "removed");
   }
 
   addOrRemoveElement(mutationType: MutationType, element: HTMLElement): void {
@@ -765,7 +781,9 @@ export default class ElementManager {
     ) {
       switch (mutationType) {
         case "added":
-          this.frameIntersectionObserver.observe(element);
+          if (element.isConnected) {
+            this.frameIntersectionObserver.observe(element);
+          }
           break;
         case "removed":
           this.frameIntersectionObserver.unobserve(element);
@@ -779,7 +797,9 @@ export default class ElementManager {
     }
 
     const type =
-      mutationType === "removed" ? undefined : this.getElementType(element);
+      mutationType === "removed" || !element.isConnected
+        ? undefined
+        : this.getElementType(element);
     if (type === undefined) {
       if (mutationType !== "added") {
         this.elements.delete(element);
@@ -802,12 +822,10 @@ export default class ElementManager {
       const root = this.shadowRoots.get(element);
       if (root !== undefined) {
         if (!root.active) {
-          // If an element has been removed and then re-inserted again, set up
-          // tracking of its shadow root again (if any). However, when
-          // `someElement.attachShadow()` is called, `someElement` might
-          // already have been in the queue. So if the tracking of the shadow
-          // root is already active, there’s no need to do it again.
           this.setShadowRoot(root.shadowRoot);
+        } else {
+          // Children created while disconnected weren't candidates yet.
+          this.queueShadowRoot(root.shadowRoot, "added");
         }
       } else if (element.shadowRoot !== null) {
         // Just after the extension is installed or updated, we might have
@@ -914,7 +932,9 @@ export default class ElementManager {
                   item.children = children;
 
                   this.addOrRemoveElement("added", element);
-                  this.queue.addedElements.add(element);
+                  if (element.isConnected) {
+                    this.queue.addedElements.add(element);
+                  }
 
                   if (deadline.timeRemaining() <= 0) {
                     this.requestIdleCallback();
@@ -935,7 +955,9 @@ export default class ElementManager {
                     const child = children[item.childIndex];
                     if (!this.queue.addedElements.has(child)) {
                       this.addOrRemoveElement("added", child);
-                      this.queue.addedElements.add(child);
+                      if (child.isConnected) {
+                        this.queue.addedElements.add(child);
+                      }
                     }
                   }
                 }
@@ -1062,11 +1084,10 @@ export default class ElementManager {
     }
 
     const candidates =
-      passedCandidates !== undefined
-        ? passedCandidates
-        : types === "selectable"
+      passedCandidates ??
+      (types === "selectable"
         ? this.getAllElements(document)
-        : this.elements.keys();
+        : this.elements.keys());
     const range = document.createRange();
     const deduper = new Deduper();
 
@@ -1705,7 +1726,7 @@ function getMeasurements(
   }
 
   time.start("measurements:end");
-  const { x, y } = nonCoveredPoint === undefined ? hintPoint : nonCoveredPoint;
+  const { x, y } = nonCoveredPoint ?? hintPoint;
 
   // Where to place the hint and the weight of the element.
   return {
@@ -2177,13 +2198,6 @@ function isWithin(point: Point, box: Box): boolean {
   );
 }
 
-function replaceConstants(code: string): string {
-  return code.replace(
-    RegExp(`\\b(${Object.keys(constants).join("|")})\\b`, "g"),
-    (name) => constants[name as keyof typeof constants]
-  );
-}
-
 function hasClickListenerProp(element: HTMLElement): boolean {
   // Adding a `onclick="..."` attribute in HTML automatically sets
   // `.onclick` of the element to a function. But in Chrome, `.onclick`
@@ -2201,7 +2215,7 @@ function hasClickListenerProp(element: HTMLElement): boolean {
 function getXY(passedBox: Box | ClientRect): { x: number; y: number } {
   // Chrome and Firefox _do_ support `.x` and `.y` on ClientRects (aka
   // DOMRects), but TypeScript does not include them.
-  const box = passedBox as Box;
+  const box = passedBox;
   return {
     x: box.x,
     y: box.y + box.height / 2,

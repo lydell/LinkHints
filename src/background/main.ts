@@ -1,12 +1,19 @@
-import { fireAndForget } from "../shared/main";
+import { fireAndForget, log } from "../shared/main";
 import BackgroundProgram from "./Program";
 
-const program = new BackgroundProgram();
+export function main(): void {
+  log("log", "Background: main.ts starting up...");
 
-fireAndForget(program.start(), "main->BackgroundProgram#start");
+  const program = new BackgroundProgram();
 
-// Attach the instance to the background page's `window` for debugging. This
-// means one can type `program` in the console opened from `about:debugging` or
-// `chrome://extensions` to look at the current state of things.
-// @ts-expect-error This is for debugging only, and should never be accessed in the code.
-window.program = program;
+  // Register critical listeners synchronously so messages sent immediately
+  // on service-worker restart are not lost.
+  program.addEarlyListeners();
+
+  fireAndForget(program.start(), "main->BackgroundProgram#start");
+
+  (globalThis as typeof globalThis & { program?: typeof program }).program =
+    program;
+}
+
+main();

@@ -43,13 +43,18 @@ export default {
     changelog: "https://github.com/lydell/LinkHints/issues/1",
     issues: "https://github.com/lydell/LinkHints/issues/",
     icon: mainIcon,
-    webExtBaseName: `link_hints-${VERSION}`,
+    webExtBaseName: `link_hints-${
+      currentBrowser === "chrome"
+        ? process.env.CHROME_BUILD_VERSION ?? VERSION
+        : VERSION
+    }`,
     geckoId: "linkhints@lydell.github.io",
   },
-  prod: currentBrowser !== undefined,
+  prod: currentBrowser !== undefined && process.env.LINKHINTS_DEV !== "1",
   browser: currentBrowser,
   src: "src",
-  compiled: "compiled",
+  compiled:
+    currentBrowser === undefined ? "compiled" : `compiled-${currentBrowser}`,
   dist: currentBrowser === undefined ? "dist" : `dist-${currentBrowser}`,
   webextIgnoreFiles: [
     "icons/*.!(svg)",
@@ -65,11 +70,8 @@ export default {
     input: "icons.tsx",
     output: "../icon.svg",
   },
-  needsPolyfill: needsPolyfill(currentBrowser),
-  polyfill: {
-    input: "../node_modules/webextension-polyfill/dist/browser-polyfill.min.js",
-    output: "browser-polyfill.js",
-  },
+  serviceWorkerEnabled: serviceWorkerEnabled(currentBrowser),
+  injectedAsContentScript: injectedAsContentScript(currentBrowser),
   background: {
     input: "background/main.ts",
     output: "background.js",
@@ -77,6 +79,10 @@ export default {
   worker: {
     input: "worker/main.ts",
     output: "worker.js",
+  },
+  injected: {
+    input: "worker/injected-main.ts",
+    output: "injected.js",
   },
   renderer: {
     input: "renderer/main.ts",
@@ -173,14 +179,23 @@ function browserSpecificIgnores(browser: Browser | undefined): Array<string> {
   }
 }
 
-function needsPolyfill(browser: Browser | undefined): boolean {
+function injectedAsContentScript(browser: Browser | undefined): boolean {
   switch (browser) {
-    case "firefox":
-      return false;
-
     case "chrome":
-    case undefined:
+    case "firefox":
       return true;
+    case undefined:
+      return false;
+  }
+}
+
+function serviceWorkerEnabled(browser: Browser | undefined): boolean {
+  switch (browser) {
+    case "chrome":
+      return true;
+    case "firefox":
+    case undefined:
+      return false;
   }
 }
 

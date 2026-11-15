@@ -29,6 +29,9 @@ const optionalRequire = optionalRequireImport(require);
 const customConfig = optionalRequire("./custom.config.cjs") || {};
 
 const PROD = config.prod;
+const BUILD_ID = PROD
+  ? config.meta.version.replace(/\W/g, "_")
+  : Date.now().toString();
 
 /** @type {{ DEFAULT_LOG_LEVEL: string, DEFAULT_STORAGE_SYNC: unknown }} */
 const { DEFAULT_LOG_LEVEL = "log", DEFAULT_STORAGE_SYNC = null } = PROD
@@ -40,6 +43,7 @@ setup();
 const main = [
   js(config.background),
   js(config.worker),
+  js(config.injected),
   js(config.renderer),
   js(config.popup),
   js(config.options),
@@ -60,7 +64,6 @@ const main = [
     css: [config.optionsCss.output],
   }),
   css(config.optionsCss),
-  config.needsPolyfill ? copy(config.polyfill) : undefined,
 ].flatMap((entry) =>
   entry === undefined
     ? []
@@ -153,8 +156,10 @@ function js({ input, output }) {
     output: {
       file: output,
       format: "iife",
+      name: path.basename(output, path.extname(output)).replace(/-/g, "_"),
       sourcemap: !PROD,
       externalLiveBindings: false,
+      inlineDynamicImports: true,
     },
     plugins: [
       replace({ ...makeGlobals(), preventAssignment: false }),
@@ -245,9 +250,6 @@ function html(files) {
     output: files.html,
     data: {
       title: files.title,
-      polyfill: config.needsPolyfill
-        ? path.relative(path.dirname(files.html), config.polyfill.output)
-        : undefined,
       js: files.js.map((src) => path.relative(path.dirname(files.html), src)),
       css: files.css.map((href) =>
         path.relative(path.dirname(files.html), href)
@@ -300,10 +302,7 @@ function makeGlobals() {
       config.browser === undefined
         ? `(navigator.userAgent.includes("Firefox") ? "firefox" : "chrome")`
         : JSON.stringify(config.browser),
-    // Note: BUILD_ID might vary between different files.
-    BUILD_ID: JSON.stringify(
-      PROD ? config.meta.version.replace(/\W/g, "_") : Date.now().toString()
-    ),
+    BUILD_ID: JSON.stringify(BUILD_ID),
     COLOR_BADGE: JSON.stringify(config.colors.badge),
     COLOR_GREEN: JSON.stringify(config.colors.green),
     COLOR_PURPLE: JSON.stringify(config.colors.purple),

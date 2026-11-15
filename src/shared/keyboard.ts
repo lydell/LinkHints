@@ -3,6 +3,8 @@ import {
   chain,
   DecoderError,
   fieldsAuto,
+  fieldsUnion,
+  number,
   string,
   stringUnion,
   tuple,
@@ -103,19 +105,15 @@ export function deserializeShortcut(
   shortcutString: string
 ): Record<string, unknown> {
   const parts = shortcutString.split(SHORTCUT_SEPARATOR);
-  const lastIndex = parts.length - 1;
-  return parts.reduce(
-    (shortcut, part, index) =>
-      index === lastIndex
-        ? // If the last part is empty, we’re deserializing a shortcut like `alt--`.
-          { ...shortcut, key: part === "" ? SHORTCUT_SEPARATOR : part }
-        : // Ignore empty parts, such as in `alt--x`.
-        part !== ""
-        ? // Modifiers.
-          { ...shortcut, [part]: true }
-        : shortcut,
-    { ...EMPTY_SHORTCUT }
-  );
+  const key = parts.pop() ?? "";
+  return {
+    ...EMPTY_SHORTCUT,
+    ...Object.fromEntries(
+      parts.filter((part) => part !== "").map((part) => [part, true])
+    ),
+    // An empty final part represents the key in shortcuts like `alt--`.
+    key: key === "" ? SHORTCUT_SEPARATOR : key,
+  };
 }
 
 export type KeyboardMapping = ReturnType<typeof KeyboardMapping>;
@@ -129,10 +127,15 @@ export const KeyboardMappingWithModifiers = fieldsAuto<KeyboardMapping>({
   action: KeyboardAction,
 });
 
-export type KeyboardModeBackground =
-  | { type: "Capture" }
-  | { type: "FromHintsState" }
-  | { type: "PreventOverTyping"; sinceTimestamp: number };
+export type KeyboardModeBackground = ReturnType<typeof KeyboardModeBackground>;
+export const KeyboardModeBackground = fieldsUnion("type", {
+  Capture: fieldsAuto({ type: stringUnion({ Capture: null }) }),
+  FromHintsState: fieldsAuto({ type: stringUnion({ FromHintsState: null }) }),
+  PreventOverTyping: fieldsAuto({
+    type: stringUnion({ PreventOverTyping: null }),
+    sinceTimestamp: number,
+  }),
+});
 
 export type KeyboardModeWorker =
   | "Capture"
@@ -231,7 +234,7 @@ export function normalizeKeypress({
     shift: keypress.shift,
     keyTranslations,
   });
-  const key = translated !== undefined ? translated : keypress.key;
+  const key = translated ?? keypress.key;
 
   // Printable and non-printable are handled slightly differently.
   const isChar = key.length === 1;

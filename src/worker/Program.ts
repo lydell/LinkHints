@@ -22,9 +22,11 @@ import {
   getLabels,
   getTextRects,
   getViewport,
+  isExtensionContextValid,
   LAST_NON_WHITESPACE,
   log,
   NON_WHITESPACE,
+  portConnection,
   Resets,
   walkTextNodes,
 } from "../shared/main";
@@ -44,7 +46,7 @@ type CurrentElements = {
   frames: Array<HTMLFrameElement | HTMLIFrameElement>;
   viewports: Array<Box>;
   types: ElementTypes;
-  indexes: Array<number>;
+  indexes: Set<number>;
   words: Array<string>;
   waitId: WaitId;
 };
@@ -87,6 +89,8 @@ export default class WorkerProgram {
 
   oneTimeWindowMessageToken: string | undefined = undefined;
 
+  connection: ReturnType<typeof portConnection> | undefined = undefined;
+
   mac = false;
 
   suppressNextKeyup: { key: string; code: string } | undefined = undefined;
@@ -98,7 +102,14 @@ export default class WorkerProgram {
     onDocumentWrite: this.addWindowListeners.bind(this),
   });
 
+  lifecycleGeneration = 0;
+
+  running = false;
+
   async start(): Promise<void> {
+    const generation = ++this.lifecycleGeneration;
+    this.running = true;
+    log("log", "WorkerProgram#start");
     this.resets.add(
       addListener(
         browser.runtime.onMessage,
@@ -108,6 +119,9 @@ export default class WorkerProgram {
     );
     this.addWindowListeners();
     await this.elementManager.start();
+    if (generation !== this.lifecycleGeneration) {
+      return;
+    }
 
     this.markTutorial();
 
@@ -119,14 +133,28 @@ export default class WorkerProgram {
     } catch {
       return;
     }
-    browser.runtime.connect().onDisconnect.addListener(() => {
+    if (generation === this.lifecycleGeneration) {
+      this.connect();
+    }
+  }
+
+  connect(): void {
+    if (!this.running) {
+      return;
+    }
+    this.connection ??= portConnection("worker", () => {
       this.stop();
     });
+    this.connection.connect();
   }
 
   stop(): void {
+    this.running = false;
+    this.lifecycleGeneration += 1;
     log("log", "WorkerProgram#stop");
     this.resets.reset();
+    this.connection?.disconnect();
+    this.connection = undefined;
     this.elementManager.stop();
     this.oneTimeWindowMessageToken = undefined;
     this.suppressNextKeyup = undefined;
@@ -196,6 +224,7 @@ export default class WorkerProgram {
 
     switch (message.type) {
       case "StateSync":
+        this.connect();
         log.level = message.logLevel;
         this.isPinned = message.isPinned;
         this.keyboardShortcuts = message.keyboardShortcuts;
@@ -278,11 +307,11 @@ export default class WorkerProgram {
         }
 
         const { indexes, words } = message;
-        current.indexes = indexes;
+        current.indexes = new Set(indexes);
         current.words = words;
 
         const elements = current.elements.filter((_elementData, index) =>
-          indexes.includes(index)
+          current.indexes.has(index)
         );
         const wordsSet = new Set(words);
         const rects = elements.flatMap((elementData) =>
@@ -560,6 +589,10 @@ export default class WorkerProgram {
   // (at least for now) the extension shortcuts always do their thing (making it
   // impossible to trigger a site shortcut using the same keys).
   onKeydown(event: KeyboardEvent): void {
+    if (!isExtensionContextValid()) {
+      this.stop();
+      return;
+    }
     if (!event.isTrusted) {
       log("log", "WorkerProgram#onKeydown", "ignoring untrusted event", event);
       return;
@@ -786,8 +819,8 @@ export default class WorkerProgram {
       Array<VisibleElement | undefined>,
       number
     ] = this.elementManager.getVisibleElements(types, viewports, time);
-    const elements = elementsWithNulls.flatMap((elementData) =>
-      elementData === undefined ? [] : elementData
+    const elements = elementsWithNulls.flatMap(
+      (elementData) => elementData ?? []
     );
 
     time.start("frames");
@@ -823,7 +856,7 @@ export default class WorkerProgram {
       frames,
       viewports,
       types,
-      indexes: [],
+      indexes: new Set(),
       words: [],
       waitId: { tag: "NotWaiting" },
     };
@@ -867,7 +900,7 @@ export default class WorkerProgram {
       words.length === 0
         ? []
         : elements.flatMap((maybeItem, index) => {
-            if (maybeItem === undefined || !current.indexes.includes(index)) {
+            if (maybeItem === undefined || !current.indexes.has(index)) {
               return [];
             }
             return getTextRectsHelper({
@@ -1519,6 +1552,8 @@ function firefoxPopupBlockerWorkaround({
       fn: (original: () => void) => () => void
     ): (() => void) => {
       const { prototype } = wrappedJSObject.Event;
+      // This must retain its receiver until the page calls it on an event.
+      // eslint-disable-next-line @typescript-eslint/unbound-method
       const original = prototype[method];
       exportFunction(fn(original), prototype, {
         defineAs: method,

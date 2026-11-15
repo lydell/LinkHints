@@ -1,11 +1,8 @@
 import { createRequire } from "module";
 
 const require = createRequire(import.meta.url);
-
 const optionalRequire = require("optional-require")(require);
-
 const config = require("./project.config").default;
-
 const customConfig = optionalRequire("./custom.config.cjs") || {};
 
 export default {

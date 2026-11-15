@@ -3,7 +3,7 @@ import crx3 from "crx3";
 import type { EventEmitter } from "events";
 import fs from "fs";
 import path from "path";
-import readdirp from "readdirp";
+import { readdirpPromise } from "readdirp";
 import { ZipFile } from "yazl";
 
 import config from "../project.config";
@@ -48,8 +48,8 @@ function relative(filePath: string): string {
 
 async function makeSourceCodeBundle(): Promise<void> {
   const files = [
-    ".eslintignore",
     ".eslintrc.js",
+    "eslint.config.js",
     ".prettierignore",
     ".prettierrc.json",
     "LICENSE",
@@ -92,7 +92,7 @@ function makeSourceCodeReadme(): string {
   return `
 Steps to reproduce this build:
 
-1. Install [Node.js] 26 with npm 11.
+1. Install [Node.js] 22.13 or newer with npm.
 2. Run \`npm ci\`.
 3. Run \`npm run build:firefox\`.
 4. Output is now available in \`dist-firefox/\`.
@@ -127,7 +127,7 @@ function getGitCommit(): string {
 }
 
 async function getAllFilesInDir(dir: string): Promise<Array<string>> {
-  const results = await readdirp.promise(dir);
+  const results = await readdirpPromise(dir);
   return results.map(({ fullPath }) => fullPath);
 }
 
